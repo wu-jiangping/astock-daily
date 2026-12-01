@@ -872,58 +872,139 @@ def fetch_global_market():
     return out
 
 
-def fetch_news(limit=12, hours=18):
-    """抓取东方财富 7x24 全球财经快讯（覆盖隔夜时段）。"""
-    url = "https://newsapi.eastmoney.com/kuaixun/v1/getlist_102_ajaxResult_100_1_.html"
-    try:
-        txt = http_get(url, referer="https://kuaixun.eastmoney.com/")
-    except Exception:
-        return []
-    start = txt.find("=")
-    if start < 0:
-        return []
-    try:
-        js = json.loads(txt[start + 1:].strip().rstrip(";"))
-    except Exception:
-        return []
-    lst = js.get("LivesList") or []
+# ---------------------------------------------------------------- 板块归类工具
+# 用户 2026-11-30：要闻就是要闻，公司公告就是公司公告，两个板块不得出现同一件事；
+# 且「有多少更新多少」，不再人为截断条数。
+def _norm_key(t):
+    """标题规范化：去栏目前缀、标点与公告套话，用于跨板块去重比对。"""
+    import re as _re
+    s = _re.sub(r"^【[^】]*】", "", str(t or ""))
+    s = _re.sub(r"[^0-9A-Za-z\u4e00-\u9fa5]", "", s)
+    for w in ("关于", "的公告", "公告", "股份有限公司", "有限责任公司", "有限公司",
+              "深圳市", "北京市", "上海市", "广州市", "报告书", "摘要", "草案",
+              "上会稿", "修订稿", "注册稿"):
+        s = s.replace(w, "")
+    return s
 
-    def collect(hrs):
-        cutoff = day_cutoff(hrs)
-        buf = []
+
+def _art_code(x):
+    """从公告链接取 art_code，作为同一份公告的唯一标识。"""
+    import re as _re
+    m = _re.search(r"/([A-Za-z0-9]+)\.html", str(x.get("链接") or ""))
+    return m.group(1) if m else ""
+
+
+def _bigrams(s):
+    return set(s[i:i + 2] for i in range(len(s) - 1))
+
+
+def same_event(a, b):
+    """两个规范化标题是否指向同一事项：子串包含或 2-gram 重合度高。"""
+    if not a or not b:
+        return False
+    if a in b or b in a:
+        return True
+    ba, bb = _bigrams(a), _bigrams(b)
+    if not ba or not bb:
+        return False
+    inter = len(ba & bb)
+    return inter >= 6 or inter / min(len(ba), len(bb)) >= 0.5
+
+
+_GOV_BODY = ("央行", "人民银行", "统计局", "发改委", "财政部", "商务部", "证监会",
+             "银保监会", "交易所", "国务院", "协会", "管理局", "海关", "外交部",
+             "工信部", "住建部", "政治局", "金融监管总局", "监管部门", "上交所",
+             "深交所", "北交所", "证券交易所")
+_ANN_NEWS_WORDS = ("公告", "招股说明书", "问询函", "关注函", "重组报告书")
+_COMPANY_HINT = ("关于", "股份", "有限公司", "公司", "集团", "控股", "科技",
+                 "电子", "生物", "医药", "能源", "材料", "智能")
+
+
+def looks_like_ann_news(title):
+    """要闻里「转述上市公司公告」的快讯：应从要闻剔除，归到公司公告板块。
+
+    只认公告体强信号；政府部门 / 交易所 / 监管机构发布的公告属宏观新闻，保留。
+    """
+    t = str(title or "")
+    if not any(w in t for w in _ANN_NEWS_WORDS):
+        return False
+    if any(w in t for w in _GOV_BODY):
+        return False
+    return any(w in t for w in _COMPANY_HINT)
+
+
+def fetch_news(limit=None, hours=18, pages=20):
+    """抓取东方财富 7x24 全球财经快讯：当天全部（不跨自然日）。
+
+    limit=None / 0 → 不限条数（用户 2026-11-30「有多少就更新多少」）。
+    接口每页 100 条，翻页直到某页末条早于当天 00:00，避免只拿到最近一页。
+    hours 保留为兼容参数；在「只当天」口径下不再收窄窗口。
+    """
+    today = now_cn().strftime("%Y-%m-%d")
+    raw, seen_id = [], set()
+    for pi in range(1, pages + 1):
+        url = ("https://newsapi.eastmoney.com/kuaixun/v1/"
+               "getlist_102_ajaxResult_100_%d_.html" % pi)
+        try:
+            txt = http_get(url, referer="https://kuaixun.eastmoney.com/")
+        except Exception:
+            break
+        start = txt.find("=")
+        if start < 0:
+            break
+        try:
+            js = json.loads(txt[start + 1:].strip().rstrip(";"))
+        except Exception:
+            break
+        lst = js.get("LivesList") or []
+        if not lst:
+            break
         for n in lst:
-            t = n.get("showtime") or ""
-            try:
-                dt = datetime.strptime(t, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
-            except Exception:
-                dt = now_cn()
-            if dt < cutoff:
+            k = str(n.get("id") or n.get("code") or
+                    (n.get("showtime"), n.get("title")))
+            if k in seen_id:
                 continue
-            title = (n.get("title") or n.get("simtitle") or "").strip()
-            digest = (n.get("digest") or "").strip()
-            if not title:
-                continue
-            tag, label, color, txt2 = explain_news(title, digest)
-            buf.append({
-                "时间": t[5:16] if len(t) >= 16 else t,
-                "标题": title[:60],
-                "来源": "东方财富",
-                "摘要": digest[:120].replace("\n", " "),
-                "链接": n.get("url_unique") or n.get("url_w"),
-                "档位": tag, "标签": label, "配色": color, "解读": txt2,
-                "_ts": dt.timestamp(),
-            })
-        return buf
+            seen_id.add(k)
+            raw.append(n)
+        # 本页最末条已早于当天，后续页只会更早
+        tail = (lst[-1].get("showtime") or "")[:10]
+        if tail and tail < today:
+            break
 
-    # 先按设定窗口取；条数不足（非交易日/凌晨时段）则自动放宽，保证内容饱满
-    out = collect(hours)
-    if len(out) < max(6, int(limit * 0.6)):
-        out = collect(hours * 2)
-    if len(out) < max(6, int(limit * 0.6)):
-        out = collect(hours * 4)
-    for x in out[:limit]:
+    cutoff = day_start()
+    out, seen_title = [], set()
+    for n in raw:
+        t = n.get("showtime") or ""
+        try:
+            dt = datetime.strptime(t, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
+        except Exception:
+            continue
+        if dt < cutoff:
+            continue
+        title = (n.get("title") or n.get("simtitle") or "").strip()
+        digest = (n.get("digest") or "").strip()
+        if not title:
+            continue
+        nk = _norm_key(title)
+        if nk and nk in seen_title:
+            continue
+        seen_title.add(nk)
+        tag, label, color, txt2 = explain_news(title, digest)
+        out.append({
+            "时间": t[5:16] if len(t) >= 16 else t,
+            "标题": title[:60],
+            "来源": "东方财富",
+            "摘要": digest[:120].replace("\n", " "),
+            "链接": n.get("url_unique") or n.get("url_w"),
+            "档位": tag, "标签": label, "配色": color, "解读": txt2,
+            "_ts": dt.timestamp(),
+        })
+    out.sort(key=lambda x: -x["_ts"])
+    if limit and limit > 0:
+        out = out[:limit]
+    for x in out:
         x.pop("_ts", None)
-    return out[:limit]
+    return out
 
 
 # ---------------------------------------------------------------- 4. 公司公告
@@ -1013,71 +1094,79 @@ def ann_weight(title, col_name=""):
     return 1
 
 
-def fetch_announcements(limit=12, hours=24):
-    """抓取最新上市公司公告（时效优先：按发布时间倒序，例行调研类过滤掉）。"""
-    url = ("https://np-anotice-stock.eastmoney.com/api/security/ann"
-           "?sr=-1&page_size=150&page_index=1&ann_type=A&client_source=web&f_node=0&s_node=0")
-    try:
-        js = json.loads(http_get(url, referer="https://data.eastmoney.com/notices/"))
-    except Exception:
-        return []
-    lst = ((js.get("data") or {}).get("list")) or []
+def fetch_announcements(limit=None, hours=24, pages=20):
+    """抓取当天全部上市公司公告（按发布时间倒序，不跨自然日）。
 
-    def collect(hrs, drop=True):
-        cutoff = day_cutoff(hrs)
-        buf = []
+    limit=None / 0 → 不限条数；翻页直到某页末条早于当天 00:00。
+    不再过滤例行公告：用户 2026-11-30 要求「有多少就更新多少」，
+    例行披露同样属于当日公告；与要闻的归类由 split_sections 统一处理。
+    """
+    today = now_cn().strftime("%Y-%m-%d")
+    raw, seen_id = [], set()
+    for pi in range(1, pages + 1):
+        url = ("https://np-anotice-stock.eastmoney.com/api/security/ann"
+               "?sr=-1&page_size=100&page_index=%d&ann_type=A"
+               "&client_source=web&f_node=0&s_node=0" % pi)
+        try:
+            js = json.loads(http_get(url, referer="https://data.eastmoney.com/notices/"))
+        except Exception:
+            break
+        lst = ((js.get("data") or {}).get("list")) or []
+        if not lst:
+            break
         for a in lst:
-            dt_s = (a.get("display_time") or a.get("notice_date") or "").replace(":000", "").strip()
-            try:
-                dt = datetime.strptime(dt_s[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
-            except Exception:
-                dt = now_cn()
-            if dt < cutoff:
+            k = str(a.get("art_code") or a.get("title_ch") or "")
+            if k in seen_id:
                 continue
-            codes = a.get("codes") or []
-            if not codes:
-                continue
-            c0 = codes[0]
-            title = (a.get("title_ch") or a.get("title") or "").strip()
-            sn = c0.get("short_name") or ""
-            if sn and title.startswith(sn):
-                rest = title[len(sn):]
-                if rest[:1] in (":", "："):
-                    title = rest[1:].strip()
-            cols = a.get("columns") or []
-            col_name = cols[0].get("column_name") if cols else ""
-            w = ann_weight(title, col_name)
-            if drop and w == 0:
-                continue  # 例行调研/活动记录类直接过滤，避免挤占最新公告
-            tag, label, color, txt2 = explain_announce(title)
-            buf.append({
-                "代码": c0.get("stock_code"),
-                "名称": sn,
-                "公告标题": title[:56],
-                "公告时间": dt_s[5:16] if len(dt_s) >= 16 else dt_s,
-                "公告类型": col_name,
-                "链接": "https://data.eastmoney.com/notices/detail/%s/%s.html" % (
-                    c0.get("stock_code"), a.get("art_code")),
-                "档位": tag, "标签": label, "配色": color, "解读": txt2,
-                "_w": w,
-                "_ts": dt.timestamp(),
-            })
-        # 最新发布在前
-        buf.sort(key=lambda x: -x["_ts"])
-        return buf
+            seen_id.add(k)
+            raw.append(a)
+        tail = (lst[-1].get("display_time") or "")[:10]
+        if tail and tail < today:
+            break
 
-    # 先取「设定窗口内、已过滤例行公告」的；不足则依次放宽，保证内容不空
-    need = max(6, int(limit * 0.6))
-    out = collect(hours, drop=True)
-    if len(out) < need:
-        out = collect(hours, drop=False)
-    if len(out) < need:
-        out = collect(hours * 2, drop=False)
-    if len(out) < need:
-        out = collect(hours * 4, drop=False)
-    out = out[:limit]
+    cutoff = day_start()
+    out, seen = [], set()
+    for a in raw:
+        dt_s = (a.get("display_time") or a.get("notice_date") or "").replace(":000", "").strip()
+        try:
+            dt = datetime.strptime(dt_s[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
+        except Exception:
+            continue
+        if dt < cutoff:
+            continue
+        codes = a.get("codes") or []
+        if not codes:
+            continue
+        c0 = codes[0]
+        title = (a.get("title_ch") or a.get("title") or "").strip()
+        sn = c0.get("short_name") or ""
+        if sn and title.startswith(sn):
+            rest = title[len(sn):]
+            if rest[:1] in (":", "："):
+                title = rest[1:].strip()
+        cols = a.get("columns") or []
+        col_name = cols[0].get("column_name") if cols else ""
+        link = "https://data.eastmoney.com/notices/detail/%s/%s.html" % (
+            c0.get("stock_code"), a.get("art_code"))
+        key = str(a.get("art_code") or "") or (str(c0.get("stock_code") or ""), _norm_key(title))
+        if key in seen:
+            continue
+        seen.add(key)
+        tag, label, color, txt2 = explain_announce(title)
+        out.append({
+            "代码": c0.get("stock_code"),
+            "名称": sn,
+            "公告标题": title[:56],
+            "公告时间": dt_s[5:16] if len(dt_s) >= 16 else dt_s,
+            "公告类型": col_name,
+            "链接": link,
+            "档位": tag, "标签": label, "配色": color, "解读": txt2,
+            "_ts": dt.timestamp(),
+        })
+    out.sort(key=lambda x: -x["_ts"])
+    if limit and limit > 0:
+        out = out[:limit]
     for x in out:
-        x.pop("_w", None)
         x.pop("_ts", None)
     return out
 
@@ -1304,6 +1393,57 @@ def fetch_lhb(top_n=6, bottom_n=4, days_back=5):
 
 
 # ---------------------------------------------------------------- 汇总
+def split_sections(news, ann, focus):
+    """板块归类：要闻只留新闻、公司公告只留公告，三者互不重复。
+
+    1) 公司公告剔除已在「重点关注」展示过的同一份公告（art_code / 代码+标题）。
+    2) 要闻剔除「转述上市公司公告」的快讯，以及与任一公告指向同一事项的快讯。
+    3) 各板块内部按规范化标题 / art_code 去重。
+    focus 保持原样（用户指定「一律重大利好」口径），返回 (news, ann)。
+    """
+    news, ann, focus = list(news or []), list(ann or []), list(focus or [])
+
+    # 1) 重点关注已单独呈现，公司公告里不再重复同一份公告
+    focus_art = {_art_code(x) for x in focus if _art_code(x)}
+    focus_keys = {(str(x.get("代码") or ""), _norm_key(x.get("公告标题")))
+                  for x in focus}
+    ann2, ann_seen = [], set()
+    for x in ann:
+        ac = _art_code(x)
+        k = (str(x.get("代码") or ""), _norm_key(x.get("公告标题")))
+        if (ac and ac in focus_art) or k in focus_keys or k in ann_seen:
+            continue
+        ann_seen.add(k)
+        ann2.append(x)
+
+    # 2) 公司名 → 该公司当日公告的规范化标题，用于判定「同一件事」
+    ann_idx = {}
+    for x in ann2 + focus:
+        nm = str(x.get("名称") or "").strip()
+        if len(nm) >= 2:
+            ann_idx.setdefault(nm, []).append(_norm_key(x.get("公告标题")))
+
+    out_news, news_seen = [], set()
+    for x in news:
+        t = str(x.get("标题") or "")
+        nt = _norm_key(t)
+        if nt and nt in news_seen:
+            continue
+        news_seen.add(nt)
+        if looks_like_ann_news(t):
+            continue
+        dup = False
+        for nm, keys in ann_idx.items():
+            if nm not in t and nm not in str(x.get("摘要") or ""):
+                continue
+            if any(same_event(nt, k) for k in keys):
+                dup = True
+                break
+        if not dup:
+            out_news.append(x)
+    return out_news, ann2
+
+
 def build(session="早报", cfg=None):
     cfg = cfg or {}
     now = now_cn()
@@ -1329,11 +1469,14 @@ def build(session="早报", cfg=None):
         span_days=cfg.get("解禁前瞻天数", 7),
         top_n=cfg.get("解禁条数", 10)), {"今日": [], "临近": [], "样本数": 0})
     result["全球市场"] = safe("全球市场", fetch_global_market, [])
+    # 全量口径（用户 2026-12-01 再次强调「所有要闻和公告都够看到」）：
+    # 直接写死不限条数，不读 config.json 里的旧条数上限。
+    # 否则云端 config.json 未同步时（仍为 12）会把当天全部又截回 12 条。
     result["要闻"] = safe("要闻", lambda: fetch_news(
-        limit=cfg.get("要闻条数", 12),
+        limit=None,
         hours=cfg.get("要闻回溯小时", 18)), [])
     result["公告"] = safe("公告", lambda: fetch_announcements(
-        limit=cfg.get("公告条数", 12),
+        limit=None,
         hours=cfg.get("公告回溯小时", 24)), [])
     result["重点关注"] = safe("重点关注", lambda: fetch_merger_announcements(
         limit=cfg.get("重点关注条数", 3),
@@ -1343,6 +1486,9 @@ def build(session="早报", cfg=None):
         top_n=cfg.get("龙虎榜买入条数", 6),
         bottom_n=cfg.get("龙虎榜卖出条数", 4),
         days_back=cfg.get("龙虎榜回溯天数", 5)), {"买入": [], "卖出": [], "交易日": "", "样本数": 0})
+    # 板块归位：要闻 / 公司公告 / 重点关注互不重复（用户 2026-11-30）
+    result["要闻"], result["公告"] = split_sections(
+        result["要闻"], result["公告"], result["重点关注"])
     return result
 
 

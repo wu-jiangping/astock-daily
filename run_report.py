@@ -112,21 +112,30 @@ def run(session, do_push=True):
     except Exception as e:
         log("    数据落盘失败: %s" % e)
 
-    log("2/3 渲染长图 ...")
+    log("2/3 渲染分页长图 ...")
     t0 = time.time()
     html_path, png_path = render.build_image(data, session)
-    size_kb = os.path.getsize(png_path) / 1024
-    log("    PNG 生成 %.0f KB (%.1fs)" % (size_kb, time.time() - t0))
-
-    # 同步到托管目录 site\latest.jpg（更新在线图片外链用）
     try:
-        from push import png_to_jpg_bytes
+        from push import load_page_images
+        pages = load_page_images(png_path)
+    except Exception:
+        pages = [png_path]  # push.py 未同步新版时仍能完成生成与推送
+    size_kb = sum(os.path.getsize(p) for p in pages) / 1024
+    log("    共 %d 张分页图，合计 %.0f KB (%.1fs)" % (
+        len(pages), size_kb, time.time() - t0))
+    for i, p in enumerate(pages, 1):
+        log("      %d/%d %s (%.0f KB)" % (i, len(pages), os.path.basename(p),
+                                          os.path.getsize(p) / 1024))
+
+    # 同步到托管目录 site\latest.jpg（第一页；微信端走多图页面）
+    try:
+        from push import png_to_jpg_full
         site_dir = os.path.join(BASE_DIR, "site")
         os.makedirs(site_dir, exist_ok=True)
-        jpg = png_to_jpg_bytes(png_path, cfg.get("图片质量", 82))
+        jpg = png_to_jpg_full(pages[0], cfg.get("图片质量", 82))
         with open(os.path.join(site_dir, "latest.jpg"), "wb") as f:
             f.write(jpg)
-        log("    托管图已更新 site\\latest.jpg (%.0f KB)" % (len(jpg) / 1024))
+        log("    托管图已更新 site\\latest.jpg (第1页 %.0f KB)" % (len(jpg) / 1024))
     except Exception as e:
         log("    托管图更新失败: %s" % e)
 

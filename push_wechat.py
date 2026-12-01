@@ -49,6 +49,11 @@ def load_cfg():
     if os.environ.get("WX_DUP_IMAGE") is not None:
         cfg["微信双推图片"] = os.environ["WX_DUP_IMAGE"].strip().lower() not in (
             "0", "false", "no", "off", "")
+    # 兼容云端 workflow 尚未同步的情况：旧链接指向单张 latest.jpg（只能看到第 1 页），
+    # 自动规范化为多图页面，保证点开能按顺序看完全部要闻与公告。
+    u = (cfg.get("图片外链") or "").strip()
+    if "wu-jiangping.github.io/astock-daily-img/latest.jpg" in u:
+        cfg["图片外链"] = u.replace("latest.jpg", "")
     return cfg
 
 
@@ -135,10 +140,10 @@ def build_text(data, img_url):
 
     L.append("————————————")
     if img_url:
-        L.append("完整长图（全部明细 + 逐条解读）：")
+        L.append("完整长图（分页展示 · 全部明细 + 逐条解读）：")
         L.append(img_url)
     else:
-        L.append("完整长图见企业微信（全部明细 + 逐条解读）")
+        L.append("完整长图（分页展示）见企业微信，含全部明细与逐条解读")
     L.append("解读为程序化规则判断，不构成投资建议")
     return "\n".join(L)
 
@@ -148,6 +153,9 @@ def build_image_html(data, img_url):
     s = data.get("场次", "早报")
     title = SESSION_TITLE.get(s, "A股简报")
     color = SESSION_COLOR.get(s, "#1a237e")
+    # 服务号图片版需要具体图片地址；多图页面地址作为 <img src> 会裂图，退回首页原图
+    if img_url and not img_url.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png")):
+        img_url = img_url.rstrip("/") + "/latest.jpg"
     return ('<div style="padding:12px 14px;margin-bottom:10px;border-radius:10px;'
             'background:linear-gradient(120deg,%s,#37474f);color:#fff;'
             'font-size:16px;font-weight:bold">%s · %s 星期%s</div>'

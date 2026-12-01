@@ -6,7 +6,9 @@
 import sys
 import os
 import json
+import re
 import subprocess
+from PIL import Image, ImageDraw, ImageFont
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -22,6 +24,11 @@ SESSION_META = {
 }
 SESSION_TAG = {"早报": "am", "午报": "noon", "晚报": "pm"}
 SESSION_EN = {"早报": "AM", "午报": "MD", "晚报": "PM"}
+
+# 分页切点只能落在「内容行」之间：给这些行打标记，shot.js 据此找可切位置。
+# 行名必须完整匹配（frow 不能误匹配 frow-l / frow-r 等内部子元素）。
+KEEP_ROW_RE = re.compile(
+    r'<div class="((?:nrow|arow|focus-row|frow|urow|mkt)(?:\s[^"]*)?)"')
 
 
 def esc(s):
@@ -199,18 +206,20 @@ def block_news(news, session="早报"):
     if not news:
         return ""
     title = "隔夜全球要闻" if session == "早报" else "今日要闻"
-    out = [section("03", title, "宏观 · 政策 · 海外动态")]
+    # 长图改为多张分页：不再用紧凑排版压缩内容，每条都保留完整版式
+    cls = "nrow"
+    out = [section("03", title, "宏观 · 政策 · 海外动态 · 当日 %d 条 · 全量" % len(news))]
     rows = []
     for x in news:
         rows.append(
-            '<div class="nrow">'
+            '<div class="%s">'
             '<div class="nrow-time">%s</div>'
             '<div class="nrow-body">'
             '<div class="nrow-title">%s %s</div>'
             '<div class="nrow-digest">%s</div>'
             '<div class="nrow-meta">%s ｜ <span style="color:%s">%s</span></div>'
             '</div></div>'
-            % (esc(x.get("时间")),
+            % (cls, esc(x.get("时间")),
                chip(x.get("标签"), x.get("配色"), "#fff"), esc(x.get("标题")),
                esc(x.get("摘要") or ""),
                esc(x.get("来源")), x.get("配色"), esc(x.get("解读"))))
@@ -246,18 +255,20 @@ def block_focus(focus):
 def block_ann(ann):
     if not ann:
         return ""
-    out = [section("04", "公司公告", "仅当日新增 · 按时效排序")]
+    cls = "arow"
+    out = [section("04", "公司公告",
+                   "仅当日新增 · 按时效排序 · 当日 %d 条 · 全量" % len(ann))]
     rows = []
     for x in ann:
         rows.append(
-            '<div class="arow">'
+            '<div class="%s">'
             '<div class="arow-l"><div class="arow-name">%s<span class="arow-code">%s</span></div>'
             '<div class="arow-time">%s</div></div>'
             '<div class="arow-body">'
             '<div class="arow-title">%s %s</div>'
             '<div class="arow-meta">%s ｜ <span style="color:%s">%s</span></div>'
             '</div></div>'
-            % (esc(x.get("名称")), esc(x.get("代码")), esc(x.get("公告时间")),
+            % (cls, esc(x.get("名称")), esc(x.get("代码")), esc(x.get("公告时间")),
                chip(x.get("标签"), x.get("配色"), "#fff"), esc(x.get("公告标题")),
                esc(x.get("公告类型") or ""), x.get("配色"), esc(x.get("解读"))))
     out.append('<div class="card">%s</div></div>' % "".join(rows))
@@ -586,6 +597,20 @@ body { font-family:'Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif
 .arow-body { flex:1; }
 .arow-title { margin-bottom:6px; font-size:14px; font-weight:700; color:#243447; line-height:1.5; }
 
+/* ---------- 全量模式：条数多时自动紧凑，保持每条不丢 ---------- */
+.nrow.compact,.arow.compact { padding:7px 2px; gap:10px; align-items:center; }
+.nrow.compact .nrow-time { width:58px; padding-left:9px; font-size:11px; }
+.nrow.compact .nrow-title,.arow.compact .arow-title { margin:0; font-size:13px;
+       font-weight:600; line-height:1.4; white-space:nowrap; overflow:hidden;
+       text-overflow:ellipsis; }
+.nrow.compact .nrow-digest { display:none; }
+.nrow.compact .nrow-meta,.arow.compact .arow-meta { display:block; padding:2px 7px;
+       font-size:10.5px; line-height:1.4; white-space:nowrap; overflow:hidden;
+       text-overflow:ellipsis; }
+.nrow.compact .nrow-body,.arow.compact .arow-body { min-width:0; }
+.arow.compact .arow-l { width:110px; }
+.arow.compact .arow-time { margin-top:2px; padding:1px 6px; }
+
 /* ---------- 重点关注（中性样式，不标红） ---------- */
 .focus-card { padding:4px 18px; background:#fbfcfd; border:1px solid #e5ebf1;
        border-left:4px solid #b0bec5; border-radius:14px; }
@@ -640,14 +665,72 @@ def render(data, session="早报"):
             '仅展示当日新增数据，当日无数据的板块不展示</div>')
 
     css = CSS.replace("__IMG_W__", str(IMG_W)).replace("__THEME__", color)
+    body_html = KEEP_ROW_RE.sub(
+        lambda m: '<div class="%s" data-keep="1"' % m.group(1), "".join(parts) + foot)
     html = ('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"/>'
             '<meta name="viewport" content="width=device-width"/>'
             '<style>%s</style></head><body><div class="page">%s</div></body></html>'
-            % (css, "".join(parts) + foot))
+            % (css, body_html))
     return html
 
 
+def _page_font(size):
+    for name in ("msyhbd.ttc", "msyh.ttc", "DejaVuSans-Bold.ttf", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+
+def _decorate_pages(meta, session, date_str, theme):
+    """分页后统一外观：第 2 页起补品牌页眉，每张底部加主题色页码条。
+
+    页码只用 ASCII / 数字，避免 Linux 云端缺中文字体时出现方框。
+    """
+    pages = meta.get("pages") or []
+    if not pages:
+        return
+    scale = float(meta.get("scale", 1))
+    brand_h = int(meta.get("brand_h", 0) * scale)
+    brand_y = int(meta.get("brand_y", 0) * scale)
+    first = Image.open(pages[0]).convert("RGB")
+    brand = (first.crop((0, brand_y, first.width, brand_y + brand_h))
+             if brand_h > 0 else None)
+    total = len(pages)
+    label = "ASTOCK DAILY   |   %s   |   %s" % (
+        SESSION_EN.get(session, "AM"), date_str or "")
+    fh = 56
+    for i, p in enumerate(pages, 1):
+        im = Image.open(p).convert("RGB")
+        strip = brand if (i > 1 and brand is not None) else None
+        extra = (strip.height if strip is not None else 0) + fh
+        out = Image.new("RGB", (im.width, im.height + extra), "#f5f7fa")
+        y = 0
+        if strip is not None:
+            out.paste(strip, (0, 0))
+            y = strip.height
+        out.paste(im, (0, y))
+        y += im.height
+        d = ImageDraw.Draw(out)
+        d.rectangle([0, y, out.width, y + 2], fill=theme)
+        font = _page_font(26)
+        d.text((24, y + 14), label, fill="#5f6d7c", font=font)
+        num = "%d / %d" % (i, total)
+        try:
+            tw = d.textlength(num, font=font)
+        except Exception:
+            tw = len(num) * 14
+        d.text((out.width - 24 - tw, y + 14), num, fill=theme, font=font)
+        out.save(p)
+
+
 def build_image(data, session="早报", out_png=None):
+    """渲染 HTML 并截成「一组」分页 PNG；返回 (html_path, 第一页 png)。
+
+    分页清单写在 <第一页>.pages.json，push.py / _push_img.py 据此读取全部页。
+    兼容旧调用：out_png 仍是主文件名，只是内容变成第 1 页。
+    """
     tag = SESSION_TAG.get(session, "am")
     day = (data.get("日期") or "unknown").replace("-", "")
     html_path = os.path.join(OUT_DIR, "report_%s_%s.html" % (day, tag))
@@ -658,9 +741,15 @@ def build_image(data, session="早报", out_png=None):
         f.write(html)
     shot = os.path.join(BASE_DIR, "shot.js")
     r = subprocess.run(["node", shot, html_path, out_png, str(IMG_W)],
-                       capture_output=True, text=True, encoding="utf-8", timeout=120)
+                       capture_output=True, text=True, encoding="utf-8", timeout=300)
     if r.returncode != 0 or not os.path.exists(out_png):
         raise RuntimeError("截图失败: %s %s" % (r.stdout.strip(), r.stderr.strip()))
+    meta_path = out_png + ".pages.json"
+    if os.path.exists(meta_path):
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+        _decorate_pages(meta, session, data.get("日期", ""),
+                        SESSION_META.get(session, SESSION_META["早报"])[1])
     return html_path, out_png
 
 

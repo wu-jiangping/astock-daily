@@ -31,8 +31,97 @@ def _post(url, payload, timeout=25):
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def png_to_jpg_full(png_path, quality=82):
+    """完整长图转 JPG：不压缩、不缩放，供微信图链 / GitHub Pages 使用。
+
+    用户明确要求「用原图」；全量要闻后长图会超过企微 2MB 限额，
+    但链接侧不受该限制，因此链接侧保留完整画质。
+    """
+    im = Image.open(png_path).convert("RGB")
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
+def load_page_images(png_path):
+    """读取分页清单（shot.js 生成）；没有清单时退化为单张长图。"""
+    meta_path = png_path + ".pages.json"
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                meta = json.load(f)
+            pages = [p for p in (meta.get("pages") or []) if os.path.exists(p)]
+            if pages:
+                return pages
+        except Exception:
+            pass
+    return [png_path]
+
+
+def png_to_jpg_parts(png_path, quality=82, max_bytes=MAX_IMG_BYTES):
+    """分页长图 → 每页一张原尺寸 JPG（不缩放、不降质），逐张发送。
+
+    切页已在渲染阶段按内容行边界完成，这里只做格式转换；
+    仅当单页仍超过企业微信 2MB 时才逐级降质（不缩放）兜底。
+    """
+    import math
+
+    def enc(img, q):
+        b = io.BytesIO()
+        img.save(b, "JPEG", quality=q, optimize=True)
+        return b.getvalue()
+
+    if os.path.exists(png_path + ".pages.json"):
+        out = []
+        for p in load_page_images(png_path):
+            im = Image.open(p).convert("RGB")
+            data, q = enc(im, quality), quality
+            while len(data) > max_bytes and q > 60:
+                q -= 4
+                data = enc(im, q)
+            if len(data) > max_bytes:
+                # 极端兜底：单页再按高度二分，仍不缩放
+                half = im.height // 2
+                for box in [(0, 0, im.width, half), (0, half, im.width, im.height)]:
+                    piece = im.crop(box)
+                    d2, q2 = enc(piece, q), q
+                    while len(d2) > max_bytes and q2 > 50:
+                        q2 -= 5
+                        d2 = enc(piece, q2)
+                    out.append(d2)
+            else:
+                out.append(data)
+        return out
+
+    # —— 旧版兼容：没有分页清单时按高度分卷 ——
+    im = Image.open(png_path).convert("RGB")
+    whole = enc(im, quality)
+    if len(whole) <= max_bytes:
+        return [whole]
+    n = max(2, math.ceil(len(whole) / (max_bytes * 0.85)))
+    parts = []
+    for _ in range(10):
+        step = math.ceil(im.height / n)
+        boxes = [(0, y, im.width, min(im.height, y + step))
+                 for y in range(0, im.height, step)]
+        parts, ok = [], True
+        for box in boxes:
+            crop = im.crop(box)
+            data, q = enc(crop, quality), quality
+            while len(data) > max_bytes and q > 38:
+                q -= 6
+                data = enc(crop, q)
+            if len(data) > max_bytes:
+                ok = False
+            parts.append(data)
+        if ok:
+            return parts
+        n += 1
+    return parts
+
+
 def png_to_jpg_bytes(png_path, quality=82):
-    """把 PNG 铺到白底转 JPG；若超限则逐级降质并缩放。"""
+    """把 PNG 铺到白底转 JPG；若超限则逐级降质并缩放（兼容旧调用）。"""
     im = Image.open(png_path).convert("RGB")
     q = quality
     scale = 1.0
@@ -72,12 +161,26 @@ def send_pushplus(token, title, content, template="html", channel="wechat"):
 
 
 def send_image(webhook, png_path, quality=82):
-    """发送图片（自动转 JPG 并压缩到限额内）。"""
-    data = png_to_jpg_bytes(png_path, quality)
-    b64 = base64.b64encode(data).decode("ascii")
-    md5 = hashlib.md5(data).hexdigest()
-    payload = {"msgtype": "image", "image": {"base64": b64, "md5": md5}}
-    return _post(webhook, payload)
+    """分页图逐张送达；单张失败不中断，避免后面的要闻/公告整批看不到。"""
+    parts = png_to_jpg_parts(png_path, quality)
+    last = {}
+    failed = []
+    for i, data in enumerate(parts, 1):
+        b64 = base64.b64encode(data).decode("ascii")
+        md5 = hashlib.md5(data).hexdigest()
+        payload = {"msgtype": "image", "image": {"base64": b64, "md5": md5}}
+        try:
+            last = _post(webhook, payload)
+            if last.get("errcode") not in (0, None):
+                failed.append("%d:%s" % (i, last.get("errmsg")))
+        except Exception as e:
+            failed.append("%d:%s" % (i, e))
+    if len(parts) > 1:
+        last["分卷"] = "%d张" % len(parts)
+    if failed:
+        last["失败页"] = ",".join(failed)
+        last["errmsg"] = "部分图片发送失败: " + last["失败页"]
+    return last
 
 
 def _clip_text(s, n):
@@ -157,7 +260,9 @@ def push(webhook, data, png_path, cfg=None, wechat_html=None):
     if webhook and cfg.get("推送图片", True):
         try:
             r = send_image(webhook, png_path, cfg.get("图片质量", 82))
-            results.append("图片:%s" % (r.get("errmsg") or r.get("errcode")))
+            results.append("图片:%s%s" % (
+                r.get("errmsg") or r.get("errcode"),
+                ("(共%s)" % r["分卷"]) if r.get("分卷") else ""))
         except Exception as e:
             results.append("图片失败:%s" % e)
     token = (cfg.get("pushplus_token") or "").strip()
