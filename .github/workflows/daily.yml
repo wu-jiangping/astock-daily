@@ -19,7 +19,43 @@ on:
         options: [早报, 午报, 晚报]
 
 jobs:
+  # ---------------------------------------------------------------- 周末规则
+  # 周六：全天不推送（早报 / 午报 / 晚报全部跳过）
+  # 周日：只推晚报（早报 / 午报跳过）
+  # 工作日：09:00 / 12:30 / 20:00 三场不变
+  # 用北京时间（UTC+8）判断：三场排队时点 07:20 / 10:50 / 18:20 都已落在
+  # 目标推送日，比按 UTC 星期猜更直观（早报 cron 会跨 UTC 日，最易判错）。
+  # 手动触发 workflow_dispatch 不受周末规则限制，方便随时验证。
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.rule.outputs.skip }}
+    steps:
+      - name: 周末推送规则
+        id: rule
+        run: |
+          python3 - <<'PYEOF'
+          import datetime, os
+          bj = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) \
+               + datetime.timedelta(hours=8)
+          wd = bj.isoweekday()                  # 1=周一 ... 6=周六 7=周日
+          sched = os.environ.get("SCHEDULE", "")
+          manual = os.environ.get("EVENT_NAME") == "workflow_dispatch"
+          early = sched in ("20 23 * * *", "50 2 * * *")   # 早报 / 午报的 cron
+          skip = (not manual) and (wd == 6 or (wd == 7 and early))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("skip=%s\n" % ("true" if skip else "false"))
+          print("北京时间 %s 星期%d | schedule=%s | %s" % (
+              bj.strftime("%Y-%m-%d %H:%M"), wd, sched or "(手动触发)",
+              "跳过（周末规则）" if skip else "正常推送"), flush=True)
+          PYEOF
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          EVENT_NAME: ${{ github.event_name }}
+
   report:
+    needs: gate
+    if: needs.gate.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -30,7 +66,7 @@ jobs:
       IMG_REPO: astock-daily-img
       WX_CHANNEL: clawbot
       WX_DUP_IMAGE: "false"
-      IMAGE_URL: "https://wu-jiangping.github.io/astock-daily-img/latest.jpg"
+      IMAGE_URL: "https://wu-jiangping.github.io/astock-daily-img/"
       TZ: Asia/Shanghai
     steps:
       - uses: actions/checkout@v4
@@ -94,7 +130,7 @@ jobs:
         continue-on-error: true
         run: |
           if python _push_img.py; then
-            echo "IMAGE_URL=https://wu-jiangping.github.io/astock-daily-img/latest.jpg" >> $GITHUB_ENV
+            echo "IMAGE_URL=https://wu-jiangping.github.io/astock-daily-img/" >> $GITHUB_ENV
           else
             echo "图上传失败，本次不附长图链接（避免指向旧图）"
             echo "IMAGE_URL=" >> $GITHUB_ENV
