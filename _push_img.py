@@ -70,6 +70,7 @@ def main():
     # 自包含读取分页清单：即使 push.py 未同步到新版也不会中断上传
     meta_path = png + ".pages.json"
     pages = [png]
+    codes = []
     if os.path.exists(meta_path):
         try:
             with open(meta_path, encoding="utf-8") as f:
@@ -77,9 +78,24 @@ def main():
             got = [p for p in (meta.get("pages") or []) if os.path.exists(p)]
             if got:
                 pages = got
+            codes = meta.get("codes") or []
         except Exception as e:
             print("分页清单读取失败，退化为单图:", e)
     n = len(pages)
+
+    # 与图片顶部横幅完全一致的唯一编号；清单缺失时按主图文件名兜底
+    import re
+    m = re.search(r'report_(\d{8})_(am|noon|pm)', os.path.basename(png))
+    se_map = {"am": "AM", "noon": "MD", "pm": "PM"}
+    se = se_map.get(m.group(2), "") if m else ""
+    theme = {"AM": "#b71c1c", "MD": "#e65100", "PM": "#1a237e"}.get(se, "#37474f")
+
+    def code_of(i):
+        if i <= len(codes) and codes[i - 1]:
+            return codes[i - 1]
+        if m:
+            return "%s-%s-%02d" % (m.group(1), se or "AM", i)
+        return "%02d" % i
     first = None
     first_ok = False
     ok_idx = []
@@ -120,17 +136,27 @@ def main():
     if len(ok_idx) < n:
         warn = ("<div style='padding:9px 12px;background:#fff3e0;color:#a85b00;font-size:13px'>"
                 "本次有 %d 张上传未成功，完整内容请查看企业微信群消息</div>") % (n - len(ok_idx))
+    # 顶部数字导航：点一下直接跳到对应编号那张，不用一路往下翻
+    nav = "".join(
+        ("<a href='#p%d' style='display:inline-block;min-width:38px;padding:6px 0;margin:2px 3px;"
+         "border-radius:6px;background:%s;color:#fff;text-decoration:none;font-size:13px'>%02d</a>")
+        % (i, theme, i) for i in ok_idx)
     head = ("<!doctype html><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<title>A股日报长图</title>"
-            "<body style='margin:0;background:#f5f6f8;font-family:sans-serif'>"
-            "<div style='padding:12px;text-align:center;font-size:14px;color:#5f6d7c'>"
-            "A股日报 · 当日全量 · 共 %d 张（按顺序浏览）</div>") % n
-    # 只列上传成功的页，避免页面出现裂图
+            "<style>body{margin:0;background:#f5f6f8;font-family:sans-serif}"
+            ".nav{position:sticky;top:0;z-index:9;background:#fff;padding:7px 6px 9px;"
+            "text-align:center;box-shadow:0 1px 4px rgba(0,0,0,.1)}"
+            ".cap{padding:10px 12px 5px;font-size:14px;color:#455a64;font-weight:bold}</style>"
+            "<body><div class='nav'><div style='font-size:13px;color:#5f6d7c;margin-bottom:6px'>"
+            "本期共 %d 张 · 点击数字跳转</div>%s</div>"
+            "<div style='padding:11px;text-align:center;font-size:14px;color:#5f6d7c'>"
+            "A股日报 · 当日全量 · 每张图顶部均有唯一编号</div>") % (n, nav)
+    # 只列上传成功的页，避免页面出现裂图；标题用与图上一致的编号
     body = "".join(
-        ("<div style='padding:8px 12px 4px;font-size:13px;color:#8795a3'>第 %d / %d 张</div>"
+        ("<div id='p%d' class='cap'>第 %d / %d 张 · 编号 %s</div>"
          "<img src='latest_%d.jpg' style='width:100%%;display:block;margin-bottom:10px'>")
-        % (i, n, i) for i in ok_idx)
+        % (i, i, n, code_of(i), i) for i in ok_idx)
     r2 = put_file("index.html", (head + warn + body + "</body>").encode("utf-8"), "update index")
     print("index.html ->", "ok" if r2.get("content") else r2)
     return 0

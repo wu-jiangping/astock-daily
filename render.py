@@ -674,7 +674,25 @@ def render(data, session="早报"):
     return html
 
 
-def _page_font(size):
+def _page_font(size, cjk=False):
+    """页码条字体；cjk=True 时只挑支持中文的字体，找不到返回 None。
+
+    本地 Windows 有微软雅黑，云端装了 fonts-noto-cjk；能加载就显示中文，
+    否则自动回退 ASCII 文案，绝不在图上出现方框字。
+    """
+    if cjk:
+        import glob
+        names = ["msyhbd.ttc", "msyh.ttc", "simhei.ttf"]
+        for pat in ("/usr/share/fonts/opentype/noto/NotoSansCJK*.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansCJK*.ttc",
+                    "/usr/share/fonts/truetype/wqy/*.ttc"):
+            names += sorted(glob.glob(pat))
+        for name in names:
+            try:
+                return ImageFont.truetype(name, size)
+            except Exception:
+                pass
+        return None
     for name in ("msyhbd.ttc", "msyh.ttc", "DejaVuSans-Bold.ttf", "DejaVuSans.ttf"):
         try:
             return ImageFont.truetype(name, size)
@@ -683,14 +701,20 @@ def _page_font(size):
     return ImageFont.load_default()
 
 
-def _decorate_pages(meta, session, date_str, theme):
-    """分页后统一外观：第 2 页起补品牌页眉，每张底部加主题色页码条。
+BAR_H = 104
 
-    页码只用 ASCII / 数字，避免 Linux 云端缺中文字体时出现方框。
+
+def _decorate_pages(meta, session, date_str, theme):
+    """分页后统一外观：每张图顶部加醒目编号横幅、底部加页码条。
+
+    唯一编号格式 <日期>-<场次>-<两位张号>（如 20261202-MD-03），
+    不同日期 / 场次 / 张号都能一眼区分；横幅底色用当场主题色。
+    中文文案仅在能加载中文字体时使用，否则自动回退 ASCII。
+    返回编号列表，由 build_image 写回 pages.json 供在线页面复用。
     """
     pages = meta.get("pages") or []
     if not pages:
-        return
+        return []
     scale = float(meta.get("scale", 1))
     brand_h = int(meta.get("brand_h", 0) * scale)
     brand_y = int(meta.get("brand_y", 0) * scale)
@@ -698,31 +722,71 @@ def _decorate_pages(meta, session, date_str, theme):
     brand = (first.crop((0, brand_y, first.width, brand_y + brand_h))
              if brand_h > 0 else None)
     total = len(pages)
-    label = "ASTOCK DAILY   |   %s   |   %s" % (
-        SESSION_EN.get(session, "AM"), date_str or "")
+    day = (date_str or "").replace("-", "") or "00000000"
+    se = SESSION_EN.get(session, "AM")
+    issue = "%s-%s" % (day, se)
+    title_cn = SESSION_META.get(session, SESSION_META["早报"])[0]
+
+    cjk_big = _page_font(30, cjk=True)
+    cjk_small = _page_font(19, cjk=True)
+    use_cn = cjk_big is not None
+    f_big = cjk_big or _page_font(30)
+    f_small = cjk_small or _page_font(19)
+    f_num = _page_font(46)
+    f_foot = _page_font(26)
     fh = 56
+    codes = []
+
     for i, p in enumerate(pages, 1):
+        code = "%s-%02d" % (issue, i)
+        codes.append(code)
         im = Image.open(p).convert("RGB")
         strip = brand if (i > 1 and brand is not None) else None
-        extra = (strip.height if strip is not None else 0) + fh
+        extra = BAR_H + (strip.height if strip is not None else 0) + fh
         out = Image.new("RGB", (im.width, im.height + extra), "#f5f7fa")
-        y = 0
+        d = ImageDraw.Draw(out)
+
+        # ---- 顶部：主题色编号横幅（所有页统一，缩略图里也能看清）----
+        d.rectangle([0, 0, out.width, BAR_H], fill=theme)
+        try:
+            d.rounded_rectangle([22, 18, 124, 86], radius=14, fill="#ffffff")
+        except Exception:
+            d.rectangle([22, 18, 124, 86], fill="#ffffff")
+        ntext = "%02d" % i
+        try:
+            bb = d.textbbox((0, 0), ntext, font=f_num)
+            nx = 73 - (bb[2] - bb[0]) / 2 - bb[0]
+            ny = 52 - (bb[3] - bb[1]) / 2 - bb[1]
+        except Exception:
+            nx, ny = 48, 24
+        d.text((nx, ny), ntext, fill=theme, font=f_num)
+        x = 148
+        main = ("第 %d / %d 张" % (i, total)) if use_cn else ("PAGE %02d / %02d" % (i, total))
+        sub = ("%s · %s · 编号 %s" % (title_cn, date_str, code)) if use_cn else \
+              ("%s | %s | ID %s" % (se, date_str, code))
+        d.text((x, 20), main, fill="#ffffff", font=f_big)
+        d.text((x, 62), sub, fill="#e6ebf5", font=f_small)
+
+        # ---- 中部：品牌条（第 2 页起）+ 正文 ----
+        y = BAR_H
         if strip is not None:
-            out.paste(strip, (0, 0))
-            y = strip.height
+            out.paste(strip, (0, y))
+            y += strip.height
         out.paste(im, (0, y))
         y += im.height
-        d = ImageDraw.Draw(out)
+
+        # ---- 底部：页码条（同样带完整编号，首尾都能定位）----
         d.rectangle([0, y, out.width, y + 2], fill=theme)
-        font = _page_font(26)
-        d.text((24, y + 14), label, fill="#5f6d7c", font=font)
-        num = "%d / %d" % (i, total)
+        label = "%s   |   ASTOCK DAILY   |   %s %s" % (code, se, date_str)
+        d.text((24, y + 14), label, fill="#5f6d7c", font=f_foot)
+        num = "%02d / %02d" % (i, total)
         try:
-            tw = d.textlength(num, font=font)
+            nw = d.textlength(num, font=f_foot)
         except Exception:
-            tw = len(num) * 14
-        d.text((out.width - 24 - tw, y + 14), num, fill=theme, font=font)
+            nw = len(num) * 14
+        d.text((out.width - 24 - nw, y + 14), num, fill=theme, font=f_foot)
         out.save(p)
+    return codes
 
 
 def build_image(data, session="早报", out_png=None):
@@ -748,8 +812,11 @@ def build_image(data, session="早报", out_png=None):
     if os.path.exists(meta_path):
         with open(meta_path, encoding="utf-8") as f:
             meta = json.load(f)
-        _decorate_pages(meta, session, data.get("日期", ""),
-                        SESSION_META.get(session, SESSION_META["早报"])[1])
+        meta["codes"] = _decorate_pages(
+            meta, session, data.get("日期", ""),
+            SESSION_META.get(session, SESSION_META["早报"])[1])
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
     return html_path, out_png
 
 

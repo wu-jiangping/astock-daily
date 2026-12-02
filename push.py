@@ -11,6 +11,8 @@ import base64
 import hashlib
 import ssl
 import io
+import time
+import threading
 import urllib.request
 
 from PIL import Image
@@ -21,6 +23,13 @@ SSL_CTX.verify_mode = ssl.CERT_NONE
 
 MAX_IMG_BYTES = 1900 * 1024  # 企业微信图片消息上限约 2MB，留余量
 
+# 企业微信群机器人限流 20 条/分钟。每张图前加一条编号短文字后消息数翻倍，
+# 若不限速，后半批图片会被限流拒收（表面成功、实际丢内容）。
+# 3.3s 间隔 ≈ 18 条/分钟，留安全余量；可用环境变量覆盖（本地验证设 0）。
+WEC_MIN_SEND_GAP = float(os.environ.get("ASTOCK_SEND_GAP", "3.3"))
+_SEND_LOCK = threading.Lock()
+_LAST_SEND = [0.0]
+
 
 def _post(url, payload, timeout=25):
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -29,6 +38,36 @@ def _post(url, payload, timeout=25):
                                           "User-Agent": "AStockDaily/1.0"})
     with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _throttled_post(url, payload, timeout=25):
+    """全进程串行限速发送，保证任何 60 秒窗口内不超过 20 条。"""
+    with _SEND_LOCK:
+        wait = WEC_MIN_SEND_GAP - (time.time() - _LAST_SEND[0])
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            return _post(url, payload, timeout)
+        finally:
+            _LAST_SEND[0] = time.time()
+
+
+def _is_freq_limit(r):
+    try:
+        return (r.get("errcode") in (45009, 45033) or
+                any(k in str(r.get("errmsg") or "").lower()
+                    for k in ("freq", "limit", "too fast")))
+    except Exception:
+        return False
+
+
+def _send_with_retry(url, payload, timeout=25):
+    """万一仍撞上限流，退避后重试一次；不重试其它错误。"""
+    r = _throttled_post(url, payload, timeout)
+    if _is_freq_limit(r):
+        time.sleep(WEC_MIN_SEND_GAP * 6)
+        r = _throttled_post(url, payload, timeout)
+    return r
 
 
 def png_to_jpg_full(png_path, quality=82):
@@ -145,9 +184,34 @@ def png_to_jpg_bytes(png_path, quality=82):
 
 
 def send_text(webhook, content):
-    """发送 markdown 文本。"""
+    """发送 markdown 文本（并入全局限速，与后续编号文字/图片共用配额）。"""
     payload = {"msgtype": "markdown", "markdown": {"content": content}}
-    return _post(webhook, payload)
+    return _throttled_post(webhook, payload)
+
+
+# 唯一编号格式：<YYYYMMDD>-<AM|MD|PM>-<NN>，由 render.py 写进 pages.json
+_CODE_SESSION = {"AM": "A股早报", "MD": "A股午报", "PM": "A股晚报"}
+
+
+def page_codes(png_path):
+    """读取每张分页图的唯一编号；云端 render.py 未同步时返回空列表。"""
+    try:
+        with open(png_path + ".pages.json", encoding="utf-8") as f:
+            codes = json.load(f).get("codes") or []
+        return codes if codes and len(codes) == len(set(codes)) else []
+    except Exception:
+        return []
+
+
+def page_caption(i, total, code=""):
+    """每张图前的短文字：序号 + 日期场次 + 唯一编号，聊天列表里也能定位。"""
+    head = "**第 %d / %d 张**" % (i, total)
+    p = (code or "").split("-")
+    if len(p) == 3 and len(p[0]) == 8 and p[0].isdigit() and p[1] in _CODE_SESSION:
+        date = "%s-%s-%s" % (p[0][:4], p[0][4:6], p[0][6:])
+        return "%s · %s %s · 编号 %s" % (
+            head, _CODE_SESSION[p[1]], date, code)
+    return "%s · 共 %d 张，按顺序浏览" % (head, total)
 
 
 PUSHPLUS_URL = "https://www.pushplus.plus/send"
@@ -160,23 +224,48 @@ def send_pushplus(token, title, content, template="html", channel="wechat"):
     return _post(PUSHPLUS_URL, payload)
 
 
-def send_image(webhook, png_path, quality=82):
-    """分页图逐张送达；单张失败不中断，避免后面的要闻/公告整批看不到。"""
+def send_image(webhook, png_path, quality=82, caption=True):
+    """分页图逐张送达，每张前先发一条编号短文字，方便聊天列表定位。
+
+    编号文字使消息数翻倍，故文字与图片统一走限速；任一单条失败都不中断，
+    避免后面的要闻/公告整批看不到。
+    """
     parts = png_to_jpg_parts(png_path, quality)
+    total = len(parts)
+    with_caption = bool(caption and total > 1)
+    codes = page_codes(png_path) if with_caption else []
     last = {}
     failed = []
+    cap_failed = []
+    cap_ok = 0
     for i, data in enumerate(parts, 1):
+        if with_caption:
+            code = codes[i - 1] if i <= len(codes) else ""
+            cap = {"msgtype": "markdown",
+                   "markdown": {"content": page_caption(i, total, code)}}
+            try:
+                r = _send_with_retry(webhook, cap)
+                if r.get("errcode") in (0, None):
+                    cap_ok += 1
+                else:
+                    cap_failed.append("%d:%s" % (i, r.get("errmsg")))
+            except Exception as e:
+                cap_failed.append("%d:%s" % (i, e))
         b64 = base64.b64encode(data).decode("ascii")
         md5 = hashlib.md5(data).hexdigest()
         payload = {"msgtype": "image", "image": {"base64": b64, "md5": md5}}
         try:
-            last = _post(webhook, payload)
+            last = _send_with_retry(webhook, payload)
             if last.get("errcode") not in (0, None):
                 failed.append("%d:%s" % (i, last.get("errmsg")))
         except Exception as e:
             failed.append("%d:%s" % (i, e))
-    if len(parts) > 1:
-        last["分卷"] = "%d张" % len(parts)
+    if total > 1:
+        last["分卷"] = "%d张" % total
+    if with_caption:
+        last["编号文字"] = "%d条" % cap_ok
+    if cap_failed:
+        last["编号文字失败"] = ",".join(cap_failed)
     if failed:
         last["失败页"] = ",".join(failed)
         last["errmsg"] = "部分图片发送失败: " + last["失败页"]
@@ -259,10 +348,12 @@ def push(webhook, data, png_path, cfg=None, wechat_html=None):
             results.append("文本失败:%s" % e)
     if webhook and cfg.get("推送图片", True):
         try:
-            r = send_image(webhook, png_path, cfg.get("图片质量", 82))
-            results.append("图片:%s%s" % (
+            r = send_image(webhook, png_path, cfg.get("图片质量", 82),
+                           caption=cfg.get("图片编号文字", True))
+            results.append("图片:%s%s%s" % (
                 r.get("errmsg") or r.get("errcode"),
-                ("(共%s)" % r["分卷"]) if r.get("分卷") else ""))
+                ("(共%s)" % r["分卷"]) if r.get("分卷") else "",
+                ("(编号文字%s)" % r["编号文字"]) if r.get("编号文字") else ""))
         except Exception as e:
             results.append("图片失败:%s" % e)
     token = (cfg.get("pushplus_token") or "").strip()
