@@ -1,0 +1,253 @@
+name: A股日报推送（主）
+
+on:
+  schedule:
+    # 时间为 UTC，北京时间 = UTC + 8
+    # 主 cron：提前约 100 分钟排队，由「等待到准点」卡点生成，保证准点推送
+    - cron: "20 23 * * *"    # 北京 07:20 排队 → 09:00 早报
+    - cron: "50 2 * * *"     # 北京 10:50 排队 → 12:30 午报
+    - cron: "20 10 * * *"    # 北京 18:20 排队 → 20:00 晚报
+    # 精确补推：主 cron 整场漏触发时，40 分钟后补一次
+    - cron: "40 1 * * *"     # 北京 09:40 → 补早报
+    - cron: "10 5 * * *"     # 北京 13:10 → 补午报
+    - cron: "40 12 * * *"    # 北京 20:40 → 补晚报
+    # 每小时巡查：GitHub 高峰期可能整段丢弃 schedule 事件（12/2 起连丢 5 场），
+    # 由 gate 自己按北京时间判断「是否到该推的场次 + 今天这一场是否已推」。
+    # 用 37 分避开整点以及上面所有 cron 的分钟，防止同一分钟重复触发。
+    - cron: "37 * * * *"     # 北京每小时 37 分；12/3 只兜晚报，12/4 起全面生效
+  workflow_dispatch:
+    inputs:
+      session:
+        description: "场次"
+        required: true
+        default: "早报"
+        type: choice
+        options: [早报, 午报, 晚报]
+
+jobs:
+  # ---------------------------------------------------------------- gate
+  # 主场次完全不访问网络，即使补推/巡查逻辑出错也不影响原本每天 3 场。
+  # 补推与巡查都靠图仓 index.html 里的唯一编号做幂等，已推则跳过。
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.rule.outputs.skip }}
+      session: ${{ steps.rule.outputs.session }}
+    steps:
+      - name: 推送规则与幂等判断
+        id: rule
+        run: |
+          python3 - <<'PYEOF'
+          import datetime, os, json, base64, urllib.request
+
+          # BJ_OVERRIDE 仅用于本地回归测试注入固定时间，GitHub 环境不会设置
+          _ov = os.environ.get("BJ_OVERRIDE", "").strip()
+          if _ov:
+              bj = datetime.datetime.strptime(_ov, "%Y-%m-%d %H:%M:%S")
+          else:
+              bj = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) \
+                   + datetime.timedelta(hours=8)
+          today = bj.strftime("%Y%m%d")
+          wd = bj.isoweekday()
+          nowmin = bj.hour * 60 + bj.minute
+          sched = os.environ.get("SCHEDULE", "")
+          manual = os.environ.get("EVENT_NAME") == "workflow_dispatch"
+          session_in = os.environ.get("INPUT_SESSION", "")
+
+          MAIN = {"20 23 * * *": ("AM", "早报"),
+                  "50 2 * * *": ("MD", "午报"),
+                  "20 10 * * *": ("PM", "晚报")}
+          BACKUP = {"40 1 * * *": ("AM", "早报"),
+                    "10 5 * * *": ("MD", "午报"),
+                    "40 12 * * *": ("PM", "晚报")}
+          PATROL = "37 * * * *"
+          # 上线当天只兜晚报，不补当天已错过的早报/午报（用户明确不补）
+          LAUNCH_DAY = "20261203"
+          # (场次码, 场次名, 补推窗口起, 补推窗口止)，单位为北京时间当天分钟数
+          SLOTS = [("AM", "早报", 9 * 60 + 40, 12 * 60),
+                   ("MD", "午报", 13 * 60 + 10, 18 * 60),
+                   ("PM", "晚报", 20 * 60 + 40, 23 * 60 + 59)]
+
+          def blocked(se):
+              if wd == 6:
+                  return True
+              if wd == 7 and se in ("AM", "MD"):
+                  return True
+              return False
+
+          def fetch_index():
+              url = ("https://api.github.com/repos/wu-jiangping/"
+                     "astock-daily-img/contents/index.html?ref=main")
+              headers = {"User-Agent": "astock-gate",
+                         "Accept": "application/vnd.github+json"}
+              tok = os.environ.get("GH_TOKEN", "").strip()
+              if tok:
+                  headers["Authorization"] = "Bearer " + tok
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  j = json.loads(resp.read().decode("utf-8"))
+              return base64.b64decode(j["content"]).decode("utf-8", "ignore")
+
+          def pushed(se):
+              return (today + "-" + se + "-") in fetch_index()
+
+          skip, session, why = False, "", ""
+
+          if manual:
+              session, why = (session_in or "早报"), "手动触发"
+          elif sched in MAIN:
+              se, session = MAIN[sched]
+              if blocked(se):
+                  skip, why = True, "周末规则"
+              else:
+                  why = "主场次准点推送"
+          elif sched in BACKUP:
+              se, session = BACKUP[sched]
+              if blocked(se):
+                  skip, why = True, "周末规则"
+              else:
+                  try:
+                      if pushed(se):
+                          skip, why = True, "本场已推送，补推跳过"
+                      else:
+                          why = "本场未推送，执行补推"
+                  except Exception as e:
+                      skip, why = True, "补推检查失败(%s)，保守跳过" % type(e).__name__
+          elif sched == PATROL:
+              if wd == 6:
+                  skip, why = True, "周六不推送"
+              elif today < LAUNCH_DAY:
+                  skip, why = True, "上线日前不巡查"
+              else:
+                  cand = [s for s in SLOTS
+                          if s[2] <= nowmin <= s[3] and not blocked(s[0])]
+                  if today == LAUNCH_DAY:
+                      cand = [s for s in cand if s[0] == "PM"]
+                  if not cand:
+                      skip, why = True, "当前无待补场次"
+                  else:
+                      se, session = cand[0][0], cand[0][1]
+                      try:
+                          if pushed(se):
+                              skip, why = True, "本场已推送，巡查跳过"
+                          else:
+                              why = "巡查发现漏推，执行补推"
+                      except Exception as e:
+                          skip, why = True, "巡查检查失败(%s)，保守跳过" % type(e).__name__
+          else:
+              skip, why = True, "未知触发来源，保守跳过"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("skip=%s\n" % ("true" if skip else "false"))
+              f.write("session=%s\n" % session)
+          print("北京时间 %s 星期%d | schedule=%s | %s | %s | session=%s" % (
+              bj.strftime("%Y-%m-%d %H:%M"), wd, sched or "(手动)",
+              "跳过" if skip else "推送", why, session or "-"), flush=True)
+          PYEOF
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SESSION: ${{ github.event.inputs.session }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+
+  # ---------------------------------------------------------------- report
+  report:
+    needs: gate
+    if: needs.gate.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+      PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      GH_OWNER: wu-jiangping
+      IMG_REPO: astock-daily-img
+      WX_CHANNEL: clawbot
+      WX_DUP_IMAGE: "false"
+      IMAGE_URL: "https://wu-jiangping.github.io/astock-daily-img/"
+      TZ: Asia/Shanghai
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --quiet pillow
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm i --no-save playwright-core
+
+      - name: 安装 Chromium
+        run: |
+          npm i --no-save playwright
+          npx playwright install chromium
+      - name: 安装中文字体
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
+      - name: 定位浏览器
+        run: echo "CHROME_PATH=$(ls ~/.cache/ms-playwright/chromium-*/chrome-linux/chrome | head -1)" >> $GITHUB_ENV
+
+      - name: 判断场次
+        run: |
+          # 优先用 gate 输出的场次（巡查/补推靠它）；主场次保留原 case 兜底
+          S="${{ needs.gate.outputs.session }}"
+          if [ -z "$S" ]; then
+            S="${{ github.event.inputs.session }}"
+            case "${{ github.event.schedule }}" in
+              "20 23 * * *") S="早报" ;;
+              "50 2 * * *")  S="午报" ;;
+              "20 10 * * *") S="晚报" ;;
+              "40 1 * * *")  S="早报" ;;
+              "10 5 * * *")  S="午报" ;;
+              "40 12 * * *") S="晚报" ;;
+            esac
+          fi
+          if [ -z "$S" ]; then
+            echo "gate 未给出场次，终止本次运行以避免误推"
+            exit 1
+          fi
+          echo "SESSION=$S" >> $GITHUB_ENV
+          echo "场次=$S (schedule=${{ github.event.schedule }})"
+
+      # 卡点等待：主 cron 睡到目标前 75 秒；补推/巡查时目标已过，wait<0 直接开跑
+      - name: 等待到准点
+        if: github.event_name == 'schedule'
+        run: |
+          python - <<'PYEOF'
+          import time, datetime, os
+          s = os.environ["SESSION"]
+          tgt = {"早报": "09:00:00", "午报": "12:30:00", "晚报": "20:00:00"}[s]
+          now = datetime.datetime.now()
+          t = datetime.datetime.strptime(now.strftime("%Y-%m-%d ") + tgt, "%Y-%m-%d %H:%M:%S")
+          wait = (t - datetime.timedelta(seconds=75) - now).total_seconds()
+          if wait > 0:
+              print("卡点等待 %.0f 秒（目标 %s %s）" % (wait, s, tgt), flush=True)
+              time.sleep(min(wait, 6300))
+              print("到点，开跑", flush=True)
+          else:
+              print("已过准点，直接开跑")
+          PYEOF
+
+      - name: 生成并推送企业微信
+        run: python run_report.py "$SESSION"
+
+      - name: 更新在线长图
+        continue-on-error: true
+        run: |
+          if python _push_img.py; then
+            echo "IMAGE_URL=https://wu-jiangping.github.io/astock-daily-img/" >> $GITHUB_ENV
+          else
+            echo "图上传失败，本次不附长图链接（避免指向旧图）"
+            echo "IMAGE_URL=" >> $GITHUB_ENV
+          fi
+
+      - name: 推送个人微信
+        run: python push_wechat.py "$SESSION"
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ github.run_number }}
+          path: out/*.png
