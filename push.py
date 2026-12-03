@@ -277,8 +277,42 @@ def _clip_text(s, n):
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
-def build_summary(data):
-    """拼装 markdown 文本概要：分区排版，随长图一起发。"""
+def reader_enabled(cfg):
+    """速览模式开关（默认开启）。
+
+    一键切回原样：config.json 加 "速览模式": false，或设环境变量 ASTOCK_READER=0。
+    云端 config.json 里没有这个键时按开启处理，不需要改配置文件。
+    """
+    v = os.environ.get("ASTOCK_READER")
+    if v is not None and v.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if "速览模式" in (cfg or {}):
+        return bool(cfg["速览模式"])
+    return True
+
+
+def _reader():
+    """reader.py 未同步到云端时返回 None，自动退回原模式，绝不中断推送。"""
+    try:
+        import reader
+        return reader
+    except Exception:
+        return None
+
+
+def build_summary(data, url="", cfg=None):
+    """速览模式：一条 30 秒读完的 markdown；关闭时仍返回原分区概要。"""
+    r = _reader()
+    if r and reader_enabled(cfg):
+        try:
+            # 企业微信 markdown 上限 4096 字节；条目多时逐级减少「必看」条数
+            for limit in (12, 9, 6, 3):
+                md = r.build_brief_md(data, url, limit=limit)
+                if len(md.encode("utf-8")) <= 3800:
+                    return md
+            return md
+        except Exception:
+            pass
     s = data.get("场次", "早报")
     date = data.get("日期", "")
     lines = ["**%s** · %s 星期%s" % (SESSION_TITLE.get(s, "A股" + s), date, data.get("星期", "")),
@@ -337,16 +371,24 @@ SESSION_TITLE = {"早报": "A股早报", "午报": "A股午报", "晚报": "A股
 
 
 def push(webhook, data, png_path, cfg=None, wechat_html=None):
-    """完整推送：企业微信文本+图片，可选 PushPlus 推个人微信。返回 (ok, detail)。"""
+    """完整推送：企业微信文本+图片，可选 PushPlus 推个人微信。返回 (ok, detail)。
+
+    速览模式下企业微信只发 1 条速览；分页长图照常生成、照常上传，
+    只是移到在线阅读器底部的「原图模式」归档区，不再逐张刷屏。
+    """
     cfg = cfg or {}
+    brief = reader_enabled(cfg) and bool(_reader())
+    url = (cfg.get("图片外链") or "").strip()
     results = []
     if webhook and cfg.get("推送文本摘要", True):
         try:
-            r = send_text(webhook, build_summary(data))
+            r = send_text(webhook, build_summary(data, url=url, cfg=cfg))
             results.append("文本:%s" % (r.get("errmsg") or r.get("errcode")))
         except Exception as e:
             results.append("文本失败:%s" % e)
-    if webhook and cfg.get("推送图片", True):
+    # 原模式仍按 cfg 逐张发图；速览模式想保留刷图可显式设「速览模式仍发图」
+    send_imgs = bool(cfg.get("速览模式仍发图", False)) if brief else cfg.get("推送图片", True)
+    if webhook and send_imgs:
         try:
             r = send_image(webhook, png_path, cfg.get("图片质量", 82),
                            caption=cfg.get("图片编号文字", True))
@@ -365,7 +407,8 @@ def push(webhook, data, png_path, cfg=None, wechat_html=None):
         except Exception as e:
             results.append("微信失败:%s" % e)
     ok = bool(results) and all("失败" not in x for x in results)
-    return ok, " | ".join(results)
+    detail = " | ".join(results)
+    return ok, ("[速览模式] " if brief else "") + detail
 
 
 if __name__ == "__main__":
