@@ -57,6 +57,10 @@ def load_cfg():
         cfg["微信渠道"] = os.environ["WX_CHANNEL"]
     if os.environ.get("IMAGE_URL") is not None:
         cfg["图片外链"] = os.environ["IMAGE_URL"]
+    # 一键切回原阅读方式：ASTOCK_READER=0（或 config.json 里 "速览模式": false）
+    if os.environ.get("ASTOCK_READER") is not None:
+        cfg["速览模式"] = os.environ["ASTOCK_READER"].strip().lower() not in (
+            "0", "false", "no", "off", "")
     return cfg
 
 
@@ -78,6 +82,11 @@ def run(session, do_push=True):
     import render
 
     cfg = load_cfg()
+    try:
+        from push import reader_enabled
+        brief = reader_enabled(cfg)
+    except Exception:
+        brief = False
     webhook = (cfg.get("webhook") or "").strip()
     token = (cfg.get("pushplus_token") or "").strip()
     if do_push and not webhook and not token:
@@ -85,6 +94,8 @@ def run(session, do_push=True):
         do_push = False
 
     log("==== 开始生成 %s ====" % session)
+    log("    阅读模式: %s" % ("速览（企业微信 1 条 + 在线完整版）" if brief
+                             else "原模式（摘要 + 逐张长图）"))
 
     log("1/3 抓取数据 ...")
     t0 = time.time()
@@ -138,6 +149,25 @@ def run(session, do_push=True):
         log("    托管图已更新 site\\latest.jpg (第1页 %.0f KB)" % (len(jpg) / 1024))
     except Exception as e:
         log("    托管图更新失败: %s" % e)
+
+    # 速览模式：同步产一份本地阅读器预览；线上版由 _push_img.py 上传
+    if brief:
+        try:
+            import reader
+            from push import page_codes
+            tag2 = render.SESSION_TAG.get(session, "am")
+            rpath = os.path.join(OUT_DIR, "reader_%s_%s.html" % (
+                now.strftime("%Y%m%d"), tag2))
+            page = reader.build_reader_html(
+                data, codes=page_codes(png_path),
+                url=(cfg.get("图片外链") or "").strip())
+            with open(rpath, "w", encoding="utf-8") as f:
+                f.write(page)
+            log("    速览阅读器 %d 条 · %.0f KB → %s" % (
+                len(reader.normalize(data)), len(page.encode("utf-8")) / 1024,
+                os.path.basename(rpath)))
+        except Exception as e:
+            log("    速览阅读器生成失败(不影响推送): %s" % e)
 
     # 生成微信版（手机阅读）
     wx_html = None
