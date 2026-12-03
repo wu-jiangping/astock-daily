@@ -63,8 +63,15 @@ def _clip(s, n):
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
-def build_text(data, img_url):
-    """ClawBot / 纯文字版：分区排版，聊天气泡里直接读完要点，末尾给长图链接。"""
+def build_text(data, img_url, cfg=None):
+    """ClawBot 纯文字：速览模式下改为速览 + 在线完整版链接；关闭时仍用原分区排版。"""
+    try:
+        import reader
+        import push as _push
+        if _push.reader_enabled(cfg):
+            return reader.build_brief_txt(data, img_url)
+    except Exception:
+        pass
     s = data.get("场次", "早报")
     title = SESSION_TITLE.get(s, "A股简报")
     L = ["%s ｜ %s 星期%s" % (title, data.get("日期", ""), data.get("星期", "")),
@@ -221,9 +228,9 @@ def main():
         return 0 if r2.get("code") == 200 else 2
 
     if channel == "clawbot":
-        # 微信 ClawBot 只下发文字 → 正文给摘要，末尾给长图链接
-        content = build_text(data, real_url)
-        print("微信渠道: ClawBot  模式: 文字+图链  内容字节: %d" % len(content.encode("utf-8")))
+        # 微信 ClawBot 只下发文字 → 正文给速览，末尾给在线完整版链接
+        content = build_text(data, real_url, cfg)
+        print("微信渠道: ClawBot  模式: 速览文字+完整版链接  内容字节: %d" % len(content.encode("utf-8")))
         r = push.send_pushplus(token, title, content, template="txt", channel="clawbot")
         print("ClawBot code=%s msg=%s" % (r.get("code"), r.get("msg")))
 
