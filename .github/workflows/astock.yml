@@ -1,4 +1,4 @@
-name: A股日报推送（主）
+﻿name: A股日报推送（主）
 
 on:
   schedule:
@@ -23,6 +23,12 @@ on:
         default: "早报"
         type: choice
         options: [早报, 午报, 晚报]
+      force:
+        description: "强制推送（忽略本场已推送的幂等判断）"
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
 
 jobs:
   # ---------------------------------------------------------------- gate
@@ -95,6 +101,19 @@ jobs:
 
           if manual:
               session, why = (session_in or "早报"), "手动触发"
+              # 多闹钟（云端任务 / 常驻闹钟 / 补推巡查）并存时，手动触发也要幂等，
+              # 否则同一场会被重复推送。图仓 index.html 里的本场编号为唯一判据。
+              se_map = {"早报": "AM", "午报": "MD", "晚报": "PM"}
+              se = se_map.get(session, "")
+              force = (os.environ.get("INPUT_FORCE", "") or "").strip() == "true"
+              if se and not force:
+                  try:
+                      if pushed(se):
+                          skip, why = True, "本场已推送，手动触发跳过"
+                      else:
+                          why = "手动触发（本场未推送）"
+                  except Exception as e:
+                      why = "手动触发（幂等检查失败 %s，放行）" % type(e).__name__
           elif sched in MAIN:
               se, session = MAIN[sched]
               if blocked(se):
@@ -148,6 +167,7 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_SESSION: ${{ github.event.inputs.session }}
+          INPUT_FORCE: ${{ github.event.inputs.force }}
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
 
   # ---------------------------------------------------------------- report
