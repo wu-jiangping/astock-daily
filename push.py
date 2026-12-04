@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 企业微信群机器人推送。
-- 文本：markdown 概要
+- 文本：默认纯文字速览（微信「企业会话」只支持 text，markdown 会显示「暂不支持此消息类型」）；可切回 markdown
 - 图片：PNG 先转 JPG（白色背景、控制在 1.9MB 内）再 base64 发送
 仅依赖标准库 + PIL。
 """
@@ -189,6 +189,12 @@ def send_text(webhook, content):
     return _throttled_post(webhook, payload)
 
 
+def send_plain_text(webhook, content):
+    """发送纯文本 text 消息：微信「企业会话」能直接显示，不需要跳企业微信。"""
+    payload = {"msgtype": "text", "text": {"content": content}}
+    return _throttled_post(webhook, payload)
+
+
 # 唯一编号格式：<YYYYMMDD>-<AM|MD|PM>-<NN>，由 render.py 写进 pages.json
 _CODE_SESSION = {"AM": "A股早报", "MD": "A股午报", "PM": "A股晚报"}
 
@@ -241,8 +247,9 @@ def send_image(webhook, png_path, quality=82, caption=True):
     for i, data in enumerate(parts, 1):
         if with_caption:
             code = codes[i - 1] if i <= len(codes) else ""
-            cap = {"msgtype": "markdown",
-                   "markdown": {"content": page_caption(i, total, code)}}
+            # 编号短文字也用 text：微信「企业会话」不渲染 markdown
+            cap = {"msgtype": "text",
+                   "text": {"content": page_caption(i, total, code).replace("**", "")}}
             try:
                 r = _send_with_retry(webhook, cap)
                 if r.get("errcode") in (0, None):
@@ -298,6 +305,86 @@ def _reader():
         return reader
     except Exception:
         return None
+
+
+WEC_TEXT_MAX = 1900  # 企业微信 text.content 上限 2048 字节，留余量
+
+
+def plain_text_enabled(cfg=None):
+    """默认发纯文本；设 WEC_MARKDOWN=1 或 cfg「企微消息类型」=markdown 可切回原样。"""
+    v = os.environ.get("WEC_MARKDOWN")
+    if v is not None and v.strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    if str((cfg or {}).get("企微消息类型", "")).strip().lower() == "markdown":
+        return False
+    return True
+
+
+def build_plain_summary(data, url="", cfg=None):
+    """企业微信 text 专用速览：一条 <=1900 字节纯文字，微信「企业会话」直接可读。
+
+    markdown / 图文卡片在微信端会变成「暂不支持此消息类型，点击前往企业微信查看」，
+    所以这条不含任何富文本标记；完整必看与逐条解读由 ClawBot 那条和在线页承载。
+    """
+    r = _reader()
+    if r and reader_enabled(cfg):
+        try:
+            items = r.normalize(data)
+            st = r.stats(data, items)
+            top, n_top = r.must_read(items, 30)
+            head = [
+                "A股%s · %s 星期%s" % (data.get("场次", "早报"),
+                                    data.get("日期", ""), data.get("星期", "")),
+                "【一眼看懂】" + r._overview(st),
+                "全量 %d 条 · 中性 %d 条已折叠" % (st["total"], st["neutral"]),
+                "————————————",
+            ]
+            tail = ["————————————",
+                    "本条为纯文字，微信里直接可读，无需跳转企业微信。"]
+            if url:
+                tail.append("全量逐条解读（可选）：" + url)
+            tail.append("解读为程序化规则判断，不构成投资建议")
+            used = [len("\n".join(head + tail).encode("utf-8")) + 160]
+            body = []
+
+            def add(line):
+                cost = len(line.encode("utf-8")) + 1
+                if used[0] + cost > WEC_TEXT_MAX:
+                    return False
+                body.append(line)
+                used[0] += cost
+                return True
+
+            if top:
+                add("【今日必看】共 %d 条" % n_top)
+            shown = 0
+            for i, x in enumerate(top, 1):
+                nm = (x["n"] + " ") if x["n"] else ""
+                if not add("%2d [%s] %s%s" % (
+                        i, x["tag"], nm, r._clip(x["title"], 42))):
+                    break
+                shown += 1
+            if shown < n_top:
+                body.append("（其余 %d 条见微信 ClawBot 速览 / 在线完整版）" % (n_top - shown))
+            body.append("【板块】" + " · ".join(
+                "%s %d" % (k, v) for k, v in st["by_g"].items()))
+            txt = "\n".join(head + body + tail)
+            if len(txt.encode("utf-8")) <= 2048:
+                return txt
+        except Exception:
+            pass
+    # 兜底：旧 markdown 概要洗成纯文字，硬截时保留免责声明
+    import re
+    try:
+        md = build_summary(data, url=url, cfg=cfg)
+    except Exception:
+        md = "A股%s · %s\n全量明细见在线版" % (
+            data.get("场次", ""), data.get("日期", ""))
+    plain = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 \2", md)
+    plain = plain.replace("**", "").replace("`", "").replace("> ", "")
+    note = "\n解读为程序化规则判断，不构成投资建议"
+    return (plain.encode("utf-8")[:WEC_TEXT_MAX - len(note.encode("utf-8"))]
+            .decode("utf-8", errors="ignore") + note)
 
 
 def build_summary(data, url="", cfg=None):
@@ -382,8 +469,16 @@ def push(webhook, data, png_path, cfg=None, wechat_html=None):
     results = []
     if webhook and cfg.get("推送文本摘要", True):
         try:
-            r = send_text(webhook, build_summary(data, url=url, cfg=cfg))
-            results.append("文本:%s" % (r.get("errmsg") or r.get("errcode")))
+            if plain_text_enabled(cfg):
+                # 微信「企业会话」只渲染 text；markdown 会变成「暂不支持此消息类型」
+                content = build_plain_summary(data, url=url, cfg=cfg)
+                r = send_plain_text(webhook, content)
+                kind = "纯文本"
+            else:
+                content = build_summary(data, url=url, cfg=cfg)
+                r = send_text(webhook, content)
+                kind = "markdown"
+            results.append("文本(%s):%s" % (kind, r.get("errmsg") or r.get("errcode")))
         except Exception as e:
             results.append("文本失败:%s" % e)
     # 原模式仍按 cfg 逐张发图；速览模式想保留刷图可显式设「速览模式仍发图」
