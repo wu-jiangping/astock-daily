@@ -82,36 +82,86 @@ def _load_data(png):
         return None
 
 
+def _prev_sessions(day):
+    """上传前读取线上旧页，提取当天已推过的场次码。
+
+    新页会覆盖旧页，若不把旧场次编号带过来，gate 会以为早报/午报没推过，
+    在晚间巡查时补发错场次的报告。
+    """
+    import re, time
+    if not day:
+        return []
+    try:
+        j = api("repos/%s/%s/contents/index.html?t=%d"
+                % (OWNER, REPO, int(time.time())))
+        html = base64.b64decode(j["content"]).decode("utf-8", "ignore")
+        return sorted(set(re.findall(r"%s-(AM|MD|PM)-" % re.escape(day), html)))
+    except Exception as e:
+        print("旧页场次读取失败（不影响本次推送）:", e)
+        return []
+
+
 def _legacy_index(n, ok_idx, theme, warn, code_of):
-    """原「分页长图」页面：阅读器不可用或数据缺失时的兜底。"""
+    """原「分页长图」页面：阅读器不可用或数据缺失时的兜底。
+
+    手机端体验：数字目录默认折叠成一行按钮，原图全部懒加载，
+    避免 60+ 个跳转数字占满半屏、65 张大图同时请求拖慢首屏。
+    """
     nav = "".join(
         ("<a href='#p%d' style='display:inline-block;min-width:38px;padding:6px 0;margin:2px 3px;"
          "border-radius:6px;background:%s;color:#fff;text-decoration:none;font-size:13px'>%02d</a>")
         % (i, theme, i) for i in ok_idx)
-    head = ("<!doctype html><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>A股日报长图</title>"
-            "<style>body{margin:0;background:#f5f6f8;font-family:sans-serif}"
-            ".nav{position:sticky;top:0;z-index:9;background:#fff;padding:7px 6px 9px;"
-            "text-align:center;box-shadow:0 1px 4px rgba(0,0,0,.1)}"
-            ".cap{padding:10px 12px 5px;font-size:14px;color:#455a64;font-weight:bold}</style>"
-            "<body><div class='nav'><div style='font-size:13px;color:#5f6d7c;margin-bottom:6px'>"
-            "本期共 %d 张 · 点击数字跳转</div>%s</div>"
-            "<div style='padding:11px;text-align:center;font-size:14px;color:#5f6d7c'>"
-            "A股日报 · 当日全量 · 每张图顶部均有唯一编号</div>") % (n, nav)
-    # 只列上传成功的页，避免页面出现裂图；标题用与图上一致的编号
-    body = "".join(
-        ("<div id='p%d' class='cap'>第 %d / %d 张 · 编号 %s</div>"
-         "<img src='latest_%d.jpg' style='width:100%%;display:block;margin-bottom:10px'>")
-        % (i, i, n, code_of(i), i) for i in ok_idx)
-    return head + warn + body + "</body>"
+    codes = [code_of(i) for i in ok_idx]
+    files = ["latest_%d.jpg" % i for i in ok_idx]
+    tpl = """<!doctype html><html lang='zh-CN'><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>A股日报长图</title>
+<style>body{margin:0;background:#f5f6f8;font-family:sans-serif}
+.nav{position:sticky;top:0;z-index:9;background:#fff;padding:10px;text-align:center;box-shadow:0 1px 4px rgba(0,0,0,.1)}
+.toggle{display:inline-block;border:0;border-radius:6px;padding:8px 16px;background:__THEME__;color:#fff;font-size:13px;cursor:pointer}
+.grid{display:none;margin-top:8px;text-align:center}
+.cap{padding:10px 12px 5px;font-size:14px;color:#455a64;font-weight:bold}
+img{background:#eceff1;min-height:60px}</style>
+<body><div class='nav'>
+<div style='font-size:13px;color:#5f6d7c;margin-bottom:8px'>本期共 __N__ 张原图 · 首屏不加载图片，点下方按钮再看</div>
+<button class='toggle' id='tg' onclick='tg()'>展开原图（共 __N__ 张，按需加载）</button>
+<div class='grid' id='grid'>__NAV__</div></div>
+__WARN__
+<div style='padding:11px;text-align:center;font-size:14px;color:#5f6d7c'>A股日报 · 当日全量 · 每张图顶部均有唯一编号</div>
+<div id='pages'></div>
+<script>
+var CODES = __CODES__;
+var FILES = __FILES__;
+function tg(){
+  var g=document.getElementById('grid'), b=document.getElementById('tg'), box=document.getElementById('pages');
+  var show = g.style.display !== 'block';
+  g.style.display = show ? 'block' : 'none';
+  b.textContent = show ? '收起原图' : '展开原图（共 __N__ 张，按需加载）';
+  if(show && !box.getAttribute('data-loaded')){
+    box.setAttribute('data-loaded','1');
+    box.innerHTML = CODES.map(function(c,i){
+      return "<div id='p"+(i+1)+"' class='cap'>第 "+(i+1)+" / __N__ 张 · 编号 "+c+"</div>"+
+             "<img src='"+FILES[i]+"' loading='lazy' decoding='async' style='width:100%;display:block;margin-bottom:10px' alt='第"+(i+1)+"张'>";
+    }).join('');
+  }
+}
+</script></body></html>"""
+    return (tpl.replace("__THEME__", theme)
+               .replace("__N__", str(n))
+               .replace("__NAV__", nav)
+               .replace("__WARN__", warn)
+               .replace("__CODES__", json.dumps(codes, ensure_ascii=False))
+               .replace("__FILES__", json.dumps(files)))
 
 
-def build_index_html(png, pages, codes, ok_idx, theme, warn="", img_base=PAGE_BASE):
+def build_index_html(png, pages, codes, ok_idx, theme, warn="", img_base=PAGE_BASE,
+                     pushed_ses=None):
     """生成在线页：优先可筛选阅读器；异常时退回原多图页面。
 
-    无论走哪条分支，页面源码里都必须出现本场编号 <YYYYMMDD>-<AM|MD|PM>-，
-    workflow 的补推/巡查 gate 靠它判断「本场是否已推」，丢了就会重复推送。
+    无论走哪条分支，页面源码里都必须出现当天各场次编号 <YYYYMMDD>-<AM|MD|PM>-：
+    workflow 的补推/巡查 gate 靠它判断「本场是否已推」。早期只写本场编号，
+    后一场覆盖前一场后，早报/午报会被误判成「漏推」而在深夜补发（2026-12-04 事故）。
+    pushed_ses 传入当天此前已推过的场次码，累计写进注释，杜绝误补。
     """
     import re
     m = re.search(r'report_(\d{8})_(am|noon|pm)', os.path.basename(png))
@@ -128,12 +178,35 @@ def build_index_html(png, pages, codes, ok_idx, theme, warn="", img_base=PAGE_BA
         return "%02d" % i
 
     legacy = _legacy_index(n, ok_idx, theme, warn, code_of)
-    marker = ""
+    # 当天累计编号：本场 + 此前各场，防止页面被覆盖后旧场次被误判为漏推
+    ses = set(pushed_ses or ())
     if day and se:
-        marker = ("\n<!-- 本场编号 %s-%s-01 起共 %d 张；供补推幂等判断，请勿删除 -->"
-                  % (day, se, n))
+        ses.add(se)
+    parts = []
+    if day and se:
+        parts.append("本场编号 %s-%s-01 起共 %d 张" % (day, se, n))
+    if day and ses:
+        parts.append("当天已推场次：" + " / ".join(
+            "%s-%s-" % (day, x) for x in sorted(ses)))
+    marker = ""
+    if parts:
+        marker = ("\n<!-- " + "；".join(parts) + "；供补推幂等判断，请勿删除 -->")
 
     data = _load_data(png)
+    if not data and day:
+        # 文件名口径偶有不一致时，退而取当天任意一份结构化数据，
+        # 尽量走阅读器（纯 HTML，秒开），不落到 65 张原图页。
+        import glob
+        cands = sorted(glob.glob(os.path.join(BASE_DIR, "out", "data_%s_*.json" % day)),
+                       key=os.path.getmtime)
+        for p in reversed(cands):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    data = json.load(f)
+                print("结构化数据按当天兜底命中:", os.path.basename(p))
+                break
+            except Exception:
+                continue
     if not data:
         print("未找到结构化数据，在线页保持原多图模式")
         return legacy + marker
@@ -244,10 +317,14 @@ def main():
         warn = ("<div style='padding:9px 12px;background:#fff3e0;color:#a85b00;font-size:13px'>"
                 "本次有 %d 张原图未上传成功；上方速览与全量明细完整，不受影响，无需跳转其它应用</div>"
                 ) % (n - len(ok_idx))
-    page = build_index_html(png, pages, codes, ok_idx, theme, warn=warn)
-    print("在线页: %s · %.0f KB" % (
+    day = m.group(1) if m else ""
+    prev = _prev_sessions(day)
+    page = build_index_html(png, pages, codes, ok_idx, theme, warn=warn,
+                            pushed_ses=prev)
+    print("在线页: %s · %.0f KB · 当天累计场次 %s" % (
         "速览阅读器" if "const D =" in page else "原多图页面",
-        len(page.encode("utf-8")) / 1024))
+        len(page.encode("utf-8")) / 1024,
+        ",".join(sorted(set(prev + ([se] if se else [])))) or "-"))
     r2 = put_file("index.html", page.encode("utf-8"), "update index")
     print("index.html ->", "ok" if r2.get("content") else r2)
     return 0
