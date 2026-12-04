@@ -147,6 +147,20 @@ jobs:
           else:
               skip, why = True, "未知触发来源，保守跳过"
 
+          # 硬闸门：2026-12-04 事故后新增。无论 schedule 残留事件、巡查补推、
+          # 还是多个闹钟并发，只要当天该场次编号已在线上页出现就一律跳过。
+          # 仅 force=true 的手动补推可以越过，便于人工重发。
+          force_any = (manual and
+                       (os.environ.get("INPUT_FORCE", "") or "").strip() == "true")
+          if not skip and session and not force_any:
+              se_hard = {"早报": "AM", "午报": "MD", "晚报": "PM"}.get(session, "")
+              if se_hard:
+                  try:
+                      if pushed(se_hard):
+                          skip, why = True, "硬闸门：当天本场已推送，跳过"
+                  except Exception as e:
+                      why += "（硬闸门检查失败 %s，放行）" % type(e).__name__
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write("skip=%s\n" % ("true" if skip else "false"))
               f.write("session=%s\n" % session)
