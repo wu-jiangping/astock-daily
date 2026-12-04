@@ -138,10 +138,10 @@ jobs:
                   # 接力彻底失败：发一条企业微信文本告警，避免静默漏推
                   hook = os.environ.get("WECOM", "").strip()
                   if hook:
-                      msg = {"msgtype": "markdown", "markdown": {"content":
-                             "## A股日报云端闹钟告警\n"
+                      msg = {"msgtype": "text", "text": {"content":
+                             "【A股日报云端闹钟告警】\n"
                              "本轮常驻闹钟结束但未能唤起下一棒，后续场次可能漏推。\n"
-                             "让助手执行一次「重启闹钟」（dispatch relay.yml）即可恢复，并可当场补推。"}}
+                             "让助手执行一次「重启闹钟」即可恢复，并可当场补推。"}}
                       try:
                           req = urllib.request.Request(
                               hook, data=json.dumps(msg).encode("utf-8"),
