@@ -4,7 +4,7 @@ A股日报「速览阅读器」。
 
 不改变抓取范围、判定体系、场次与渠道，只改变「怎么看」：
   1) build_brief_md(data, url)   企业微信 markdown：30 秒读完的一条消息
-  2) build_brief_txt(data, url)  微信 ClawBot 纯文字：同样速览，<=3600 字节
+  2) build_brief_txt(data, url)  微信 ClawBot 纯文字：自包含速览，<=3600 字节，不依赖跳转
   3) build_reader_html(data, ...) 全量可交互网页：默认折叠中性，可筛选/搜索
 
 命令行：python reader.py out/data_20261202_noon.json [输出.html] [速览.txt]
@@ -190,35 +190,88 @@ def build_brief_md(data, url, items=None, limit=12):
     return "\n".join(L)
 
 
+def _bytes(s):
+    return len(str(s).encode("utf-8"))
+
+
 def build_brief_txt(data, url, items=None, limit=12):
-    """微信 ClawBot 纯文字：同样速览，严格 <=3600 字节。"""
+    """微信 ClawBot 专用：一条纯文字在微信里直接读完，不依赖点链接 / 不跳 App。
+
+    ClawBot 只推送文字（PushPlus 官方：非 txt 模板仅展示前 50 字，其余要点
+    「查询详情」），消息里的链接在微信里也可能点不开、或被交给了企业微信。
+    因此按优先级把「必看（含解读）→ 其余方向性 → 板块分布」直接写进正文，
+    严格控制在 3400 字节内；链接降级为可选，免责声明永远保留。
+    """
     items = items if items is not None else normalize(data)
     st = stats(data, items)
-    top, n_top = must_read(items, limit)
-    L = [_headline(data, st),
-         "全量 %d 条 · 中性 %d 条已折叠，这里只列要紧的" % (st["total"], st["neutral"]),
-         "【一眼看懂】" + _overview(st), "————————————"]
-    if top:
-        L.append("【今日必看】%d 条（先显示 %d 条）" % (n_top, len(top)))
-        for i in top:
-            nm = (i["n"] + " ") if i["n"] else ""
-            L.append(" [%s] %s%s" % (i["tag"], nm, _clip(i["title"], 30)))
-        L.append("")
-    L.append("【全量明细】" + " · ".join("%s %d" % (k, v) for k, v in st["by_g"].items()))
+    # 微信侧尽量把「必看」一次列全；企业微信 markdown 侧仍按 limit 显示
+    top, n_top = must_read(items, max(limit, 30))
+
+    head = [
+        _headline(data, st),
+        "【一眼看懂】" + _overview(st),
+        "全量 %d 条 · 中性 %d 条已折叠，下面只列要紧的" % (st["total"], st["neutral"]),
+        "————————————",
+    ]
+    group = "【板块】" + " · ".join("%s %d" % (k, v) for k, v in st["by_g"].items())
+    tail = ["————————————",
+            "以上即今日全部要点，微信内直接读完，无需跳转任何应用。"]
     if url:
-        L.append("完整版（可筛选/搜索/逐条解读）：")
-        L.append(url)
+        tail.append("全量逐条解读（可选，链接打不开不影响上面内容）：")
+        tail.append(url)
     else:
-        L.append("完整版见企业微信，或稍后重试在线版")
-    L.append("解读为程序化规则判断，不构成投资建议")
-    txt = "\n".join(L)
-    b = txt.encode("utf-8")
-    if len(b) > 3500:  # 留出尾部，避免免责声明被截
-        while len(b) > 3400 and len(L) > 6:
-            L.pop(6)
-            b = "\n".join(L).encode("utf-8")
-        txt = "\n".join(L)
-    return txt
+        tail.append("全量明细与逐条解读见在线完整版")
+    tail.append("解读为程序化规则判断，不构成投资建议")
+
+    BUDGET = 3400
+    # 预留 160 字节给「省略提示」与换行，避免尾部被截断
+    used = _bytes("\n".join(head + [group] + tail)) + 160
+    body = []
+
+    def add(line):
+        nonlocal used
+        cost = _bytes(line) + 1
+        if used + cost > BUDGET:
+            return False
+        body.append(line)
+        used += cost
+        return True
+
+    if top:
+        add("【今日必看】共 %d 条" % n_top)
+    shown_top = 0
+    for i, x in enumerate(top, 1):
+        nm = (x["n"] + " ") if x["n"] else ""
+        if not add("%2d [%s] %s%s" % (i, x["tag"], nm, _clip(x["title"], 55))):
+            break
+        shown_top += 1
+        # 解读只留「依据」，去掉「重大利好：对个股正向｜」这类套话，把字节让给完整标题
+        jd = (x["jd"].split("｜", 1)[-1] if "｜" in x["jd"] else x["jd"])
+        jd = _clip(jd.replace("依据 ", ""), 26)
+        if jd and x["k"] != "neutral":
+            add("    解读：" + jd)  # 预算不足时自动省略解读，不影响主条目
+    if shown_top < n_top:
+        body.append("（其余 %d 条必看见在线完整版）" % (n_top - shown_top))
+
+    rest = [x for x in items if x["w"] >= 2 and not any(
+        _dup_title(x["title"], y["title"]) for y in top)]
+    rest.sort(key=lambda x: (x["w"], x["t"]), reverse=True)
+    shown_rest = 0
+    if rest and shown_top == len(top):
+        add("【其余方向性】利好 %d / 利空 %d" % (st["up"], st["down"]))
+        for x in rest:
+            nm = (x["n"] + " ") if x["n"] else ""
+            if not add(" · [%s] %s%s" % (x["tag"], nm, _clip(x["title"], 38))):
+                break
+            shown_rest += 1
+        if shown_rest < len(rest):
+            body.append("（其余 %d 条方向性见在线完整版）" % (len(rest) - shown_rest))
+
+    lines = head + body + [group] + tail
+    # 兜底：极端情况下只删正文，保证头尾（含链接与免责声明）完整
+    while _bytes("\n".join(lines)) > BUDGET and len(lines) > len(head) + len(tail) + 1:
+        lines.pop(len(head))
+    return "\n".join(lines)
 
 
 HTML_TMPL = r"""<!doctype html>
