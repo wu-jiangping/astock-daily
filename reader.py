@@ -318,7 +318,7 @@ header h1{margin:0;font-size:20px}header .sub{opacity:.9;font-size:13px;margin-t
 .mrow{display:flex;gap:8px;padding:7px 0;border-bottom:1px solid #f1f3f6;font-size:13.5px;align-items:flex-start}
 .mrow:last-child{border-bottom:none}
 .imgs{margin-top:18px;background:#fff;border-radius:12px;padding:14px 16px}
-.imgs h2{font-size:16px;margin:0 0 8px}.imgs .g{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.imgs h2{font-size:16px;margin:0 0 8px}.imgs .g{display:none;flex-wrap:wrap;gap:6px;margin-top:8px}.imgs .g.on{display:flex}
 .imgs a{display:inline-block;border:1px solid #dde3ea;border-radius:6px;padding:5px 9px;font-size:12px;color:__THEME__;text-decoration:none}
 footer{text-align:center;color:#8a94a3;font-size:12px;margin-top:22px}
 </style></head><body>
@@ -339,7 +339,8 @@ footer{text-align:center;color:#8a94a3;font-size:12px;margin-top:22px}
   <div class="must"><h2>今日必看</h2><div class="tip">按影响档位排序，中性资讯不进这里</div><div id="must"></div></div>
   <div id="list"></div>
   <div class="imgs"><h2>原图模式（分页长图 · 编号归档）</h2>
-    <div style="font-size:12.5px;color:#6b7280">原来的分页长图仍完整保留，点编号可查看对应原图。</div>
+    <div style="font-size:12.5px;color:#6b7280">原来的分页长图仍完整保留，默认收起，点开可查看对应原图。</div>
+    <div class="fold" id="imgbtn" onclick="toggleImgs()">展开原图编号（<span id="imgn">0</span> 张）</div>
     <div class="g" id="imgnav"></div></div>
   <footer>解读为程序化规则判断，仅供参考，不构成投资建议</footer>
 </div>
@@ -356,6 +357,12 @@ $("chips").innerHTML = D.meta.chips.map(c => '<span class="chip">'+esc(c[0])+' <
 $("imgnav").innerHTML = D.codes.length
   ? D.codes.map((c,i) => '<a href="'+D.imgBase+(D.imgFiles[i] || ('latest_'+(i+1)+'.jpg'))+'" target="_blank">'+esc(c)+'</a>').join("")
   : '<span style="font-size:12.5px;color:#8a94a3">本期未生成分页长图</span>';
+$("imgn").textContent = D.codes.length;
+function toggleImgs(){
+  var g = $("imgnav"), b = $("imgbtn");
+  var on = g.classList.toggle("on");
+  b.innerHTML = on ? "收起原图编号" : "展开原图编号（" + D.codes.length + " 张）";
+}
 
 let filt = "all", query = "", openFold = false;
 const GROUPS = ["重点关注","公司公告","要闻","最新财报","限售解禁","龙虎榜"];
