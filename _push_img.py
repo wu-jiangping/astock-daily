@@ -242,7 +242,8 @@ def main():
     warn = ""
     if len(ok_idx) < n:
         warn = ("<div style='padding:9px 12px;background:#fff3e0;color:#a85b00;font-size:13px'>"
-                "本次有 %d 张上传未成功，完整内容请查看企业微信群消息</div>") % (n - len(ok_idx))
+                "本次有 %d 张原图未上传成功；上方速览与全量明细完整，不受影响，无需跳转其它应用</div>"
+                ) % (n - len(ok_idx))
     page = build_index_html(png, pages, codes, ok_idx, theme, warn=warn)
     print("在线页: %s · %.0f KB" % (
         "速览阅读器" if "const D =" in page else "原多图页面",
