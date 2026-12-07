@@ -466,6 +466,11 @@ def push(webhook, data, png_path, cfg=None, wechat_html=None):
     cfg = cfg or {}
     brief = reader_enabled(cfg) and bool(_reader())
     url = (cfg.get("图片外链") or "").strip()
+    # 微信/企业会话会按 URL 缓存网页。固定地址会让下一场消息点开时命中上一场缓存，
+    # 出现「发的是早报、点开还是昨天晚报」。加时间戳强制每场拉新页（与 ClawBot 一致）。
+    if url:
+        _sep = "&" if "?" in url else "?"
+        url = "%s%s_v=%s" % (url, _sep, time.strftime("%Y%m%d%H%M"))
     results = []
     if webhook and cfg.get("推送文本摘要", True):
         try:
