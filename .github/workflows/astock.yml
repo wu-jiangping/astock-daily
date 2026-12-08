@@ -97,7 +97,21 @@ jobs:
               se_map = {"早报": "AM", "午报": "MD", "晚报": "PM"}
               se = se_map.get(session, "")
               force = (os.environ.get("INPUT_FORCE", "") or "").strip() == "true"
-              if se and not force:
+              # 场次时间窗口校验：2026-12-08 事故——本机 WorkBuddy 本地备用任务
+              # 在早上开机后被补跑，dispatch 了 session=晚报，gate 只查「今天晚报
+              # 未推」就放行，导致 09:20 误发晚报。这里要求手动触发的场次必须与
+              # 当前北京时间匹配；force=true 的人工补推可越过。
+              WIN = {"AM": (8 * 60, 12 * 60 + 30),
+                     "MD": (12 * 60, 18 * 60),
+                     "PM": (19 * 60, 23 * 60 + 59)}
+              if se and not force and se in WIN:
+                  a, b = WIN[se]
+                  if not (a <= nowmin <= b):
+                      skip, why = True, "场次时间窗口不符（%s 不在 %02d:%02d-%02d:%02d），跳过" % (
+                          session, a // 60, a % 60, b // 60, b % 60)
+              if not skip and se and not force and blocked(se):
+                  skip, why = True, "周末规则，手动触发跳过"
+              if not skip and se and not force:
                   try:
                       if pushed(se):
                           skip, why = True, "本场已推送，手动触发跳过"
