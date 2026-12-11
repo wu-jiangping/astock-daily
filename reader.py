@@ -89,6 +89,14 @@ def normalize(data):
             _s(x, "名称"), _s(x, "解禁市值"), _s(x, "解禁比例"))
         items.append(_item("限售解禁", head, x, summary=_s(x, "解禁类型"),
                            time=_s(x, "解禁日期")))
+    for x in (data.get("股权登记日") or []):
+        head = "%s 股权登记日 %s · %s" % (
+            _s(x, "名称"), _s(x, "股权登记日"), _s(x, "方案"))
+        items.append(_item("股权登记日", head, x,
+                           name=_s(x, "代码"),
+                           summary="公告 %s · 除权除息 %s" % (
+                               _s(x, "公告日期"), _s(x, "除权除息日")),
+                           time=_s(x, "股权登记日")))
     lhb = data.get("龙虎榜") or {}
     if lhb.get("是否当日"):
         for x in (lhb.get("买入") or []):
@@ -162,6 +170,8 @@ def _overview(st):
         seg.append("财报 %d" % st["by_g"]["最新财报"])
     if st["by_g"].get("限售解禁"):
         seg.append("解禁 %d" % st["by_g"]["限售解禁"])
+    if st["by_g"].get("股权登记日"):
+        seg.append("股权登记 %d" % st["by_g"]["股权登记日"])
     return " · ".join(seg)
 
 
@@ -365,7 +375,7 @@ function toggleImgs(){
 }
 
 let filt = "all", query = "", openFold = false;
-const GROUPS = ["重点关注","公司公告","要闻","最新财报","限售解禁","龙虎榜"];
+const GROUPS = ["重点关注","公司公告","要闻","最新财报","限售解禁","股权登记日","龙虎榜"];
 function match(it){
   if (filt === "focus" && it.g !== "重点关注") return false;
   if (["up","down","neutral"].includes(filt) && it.k !== filt) return false;
