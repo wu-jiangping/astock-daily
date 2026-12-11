@@ -344,7 +344,11 @@ def build_plain_summary(data, url="", cfg=None):
             if url:
                 tail.append("全量逐条解读（可选）：" + url)
             tail.append("解读为程序化规则判断，不构成投资建议")
-            used = [len("\n".join(head + tail).encode("utf-8")) + 160]
+            # 板块统计行（含新增的股权登记日）无条件保留：先把它计入预算，
+            # 让正文为它让路，避免极端情况下顶过企微 2048 字节上限落到兜底分支。
+            board_line = "【板块】" + " · ".join(
+                "%s %d" % (k, v) for k, v in st["by_g"].items())
+            used = [len("\n".join(head + [board_line] + tail).encode("utf-8")) + 160]
             body = []
 
             def add(line):
@@ -366,8 +370,7 @@ def build_plain_summary(data, url="", cfg=None):
                 shown += 1
             if shown < n_top:
                 body.append("（其余 %d 条见微信 ClawBot 速览 / 在线完整版）" % (n_top - shown))
-            body.append("【板块】" + " · ".join(
-                "%s %d" % (k, v) for k, v in st["by_g"].items()))
+            body.append(board_line)
             txt = "\n".join(head + body + tail)
             if len(txt.encode("utf-8")) <= 2048:
                 return txt
