@@ -201,6 +201,35 @@ def block_unlock(u):
     return "".join(out)
 
 
+# ---------------- 股权登记日公告 ----------------
+def block_equity_record(rows):
+    """股权登记日公告：当天公告且已确定登记日的分红送配，中性呈现。"""
+    rows = list(rows or [])
+    if not rows:
+        return ""
+    out = [section("登", "股权登记日公告", "当日公告 · 已确定登记日")]
+    body = []
+    for x in rows:
+        body.append(
+            '<div class="urow">'
+            '<div class="urow-l"><div class="urow-name">%s<span class="urow-code">%s</span></div>'
+            '<div class="urow-sub">公告日 %s</div></div>'
+            '<div class="urow-m">'
+            '<span class="fstat"><label>股权登记日</label><b>%s</b></span>'
+            '<span class="fstat"><label>除权除息日</label><b>%s</b></span>'
+            '<span class="fstat"><label>方案</label><b>%s</b></span>'
+            '</div>'
+            '<div class="urow-r">%s<div class="urow-exp" style="border-left-color:#90a4ae">%s</div></div>'
+            '</div>'
+            % (esc(x.get("名称")), esc(x.get("代码")),
+               esc(x.get("公告日期")),
+               esc(x.get("股权登记日")), esc(x.get("除权除息日")),
+               esc(x.get("方案")),
+               chip("中性", "#90a4ae", "#fff"), esc(x.get("解读"))))
+    out.append('<div class="card">%s</div></div>' % "".join(body))
+    return "".join(out)
+
+
 # ---------------- 要闻 ----------------
 def block_news(news, session="早报"):
     if not news:
@@ -331,14 +360,14 @@ def block_lhb(l):
 # ---------------- 微信版（PushPlus / 手机阅读）----------------
 # 微信公众号不支持 flex/grid，这里用 table + 内联样式，并控制总长度
 WX_LIMITS = [
-    {"财报喜": 5, "财报雷": 3, "解禁": 5, "要闻": 5, "公告": 5, "龙虎买": 4, "龙虎卖": 3, "重点": 2},
-    {"财报喜": 4, "财报雷": 2, "解禁": 4, "要闻": 4, "公告": 4, "龙虎买": 3, "龙虎卖": 2, "重点": 2},
-    {"财报喜": 3, "财报雷": 2, "解禁": 3, "要闻": 3, "公告": 3, "龙虎买": 2, "龙虎卖": 2, "重点": 1},
-    {"财报喜": 3, "财报雷": 1, "解禁": 3, "要闻": 3, "公告": 3, "龙虎买": 2, "龙虎卖": 1, "重点": 1},
-    {"财报喜": 2, "财报雷": 1, "解禁": 2, "要闻": 2, "公告": 2, "龙虎买": 1, "龙虎卖": 1, "重点": 1},
-    {"财报喜": 2, "财报雷": 1, "解禁": 1, "要闻": 1, "公告": 1, "龙虎买": 1, "龙虎卖": 0, "重点": 1},
-    {"财报喜": 1, "财报雷": 1, "解禁": 1, "要闻": 1, "公告": 1, "龙虎买": 1, "龙虎卖": 0, "重点": 1},
-    {"财报喜": 1, "财报雷": 0, "解禁": 1, "要闻": 1, "公告": 1, "龙虎买": 0, "龙虎卖": 0, "重点": 1},
+    {"财报喜": 5, "财报雷": 3, "解禁": 5, "股权": 5, "要闻": 5, "公告": 5, "龙虎买": 4, "龙虎卖": 3, "重点": 2},
+    {"财报喜": 4, "财报雷": 2, "解禁": 4, "股权": 4, "要闻": 4, "公告": 4, "龙虎买": 3, "龙虎卖": 2, "重点": 2},
+    {"财报喜": 3, "财报雷": 2, "解禁": 3, "股权": 3, "要闻": 3, "公告": 3, "龙虎买": 2, "龙虎卖": 2, "重点": 1},
+    {"财报喜": 3, "财报雷": 1, "解禁": 3, "股权": 3, "要闻": 3, "公告": 3, "龙虎买": 2, "龙虎卖": 1, "重点": 1},
+    {"财报喜": 2, "财报雷": 1, "解禁": 2, "股权": 2, "要闻": 2, "公告": 2, "龙虎买": 1, "龙虎卖": 1, "重点": 1},
+    {"财报喜": 2, "财报雷": 1, "解禁": 1, "股权": 2, "要闻": 1, "公告": 1, "龙虎买": 1, "龙虎卖": 0, "重点": 1},
+    {"财报喜": 1, "财报雷": 1, "解禁": 1, "股权": 1, "要闻": 1, "公告": 1, "龙虎买": 1, "龙虎卖": 0, "重点": 1},
+    {"财报喜": 1, "财报雷": 0, "解禁": 1, "股权": 1, "要闻": 1, "公告": 1, "龙虎买": 0, "龙虎卖": 0, "重点": 1},
 ]
 # PushPlus 内容按 UTF-8 字节计（中文 1 字 = 3 字节），必须按字节判定
 WX_MAX_BYTES = 3600
@@ -413,6 +442,18 @@ def render_wechat(data, session="早报", max_bytes=WX_MAX_BYTES):
                 '<font color="%s"><b>%s</b></font>' % (x.get("配色"), esc(x.get("标签"))),
             ] for x in ul]
             p.append(_wx_table(["名称", "日期", "占总股本", "解读"], rows))
+
+        # 股权登记日公告
+        eq = (data.get("股权登记日") or [])[:lim.get("股权", 4)]
+        if eq:
+            p.append("<h3>股权登记日公告</h3>")
+            erows = [[
+                "%s<br><font color=\"#999\">%s</font>" % (esc(x.get("名称")), esc(x.get("代码"))),
+                "%s<br><font color=\"#999\">除息 %s</font>" % (
+                    esc(x.get("股权登记日")), esc(x.get("除权除息日"))),
+                esc(x.get("方案")),
+            ] for x in eq]
+            p.append(_wx_table(["公司", "股权登记日", "方案"], erows))
 
         # 要闻
         nw = (data.get("要闻") or [])[:lim["要闻"]]
@@ -653,6 +694,7 @@ def render(data, session="早报"):
     parts = [top, block_market(data.get("全球市场"), session),
              block_finance(data.get("财报") or {}),
              block_unlock(data.get("解禁") or {}),
+             block_equity_record(data.get("股权登记日") or []),
              block_news(data.get("要闻"), data.get("场次", "早报")),
              block_focus(data.get("重点关注")),
              block_ann(data.get("公告")),
