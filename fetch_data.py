@@ -1393,6 +1393,90 @@ def fetch_lhb(top_n=6, bottom_n=4, days_back=5):
 
 
 # ---------------------------------------------------------------- 汇总
+def explain_equity_record(x):
+    """股权登记日公告解读：中性事件，说明关键日期与分红方案，不夸大。"""
+    nm = str(x.get("名称") or "")
+    rec = str(x.get("股权登记日") or "")
+    ex = str(x.get("除权除息日") or "")
+    plan = str(x.get("方案") or "")
+    prog = str(x.get("进度") or "")
+    seg = []
+    if plan:
+        seg.append(plan)
+    if rec:
+        seg.append("股权登记日 %s" % rec)
+    if ex:
+        seg.append("除权除息日 %s" % ex)
+    head = "；".join(seg)
+    tail = "登记日收盘持有可享本次分红；以公司公告为准"
+    if prog and prog != "实施分配":
+        tail = "%s 阶段，日期以最终实施公告为准" % prog
+    return (head + "。" + tail) if head else tail
+
+
+def fetch_equity_record(limit=None, days=3, pages=20):
+    """股权登记日公告：当天发布且已确定股权登记日的分红送配方案。
+
+    数据源：东财分红送配 RPT_SHAREBONUS_DET。口径与「只看当天」一致：
+    NOTICE_DATE（公告日）落在当天 00:00 起；且必须已有 EQUITY_RECORD_DATE
+    （排除仅「董事会决议通过」尚未定登记日的预案）。同一公司若多份，取公告最新一份。
+    """
+    today = day_start()
+    seen = set()
+    out = []
+    for pn in range(1, pages + 1):
+        rows = em_dc("RPT_SHAREBONUS_DET", page_number=pn, page_size=100,
+                     sort_columns="NOTICE_DATE,SECURITY_CODE", sort_types="-1,1")
+        if not rows:
+            break
+        oldest = None
+        for x in rows:
+            notice = str(x.get("NOTICE_DATE") or "")[:10]
+            rec = str(x.get("EQUITY_RECORD_DATE") or "")[:10]
+            if not notice or notice == "None":
+                continue
+            oldest = notice
+            # 只取当天公告
+            if notice < today.strftime("%Y-%m-%d"):
+                continue
+            # 必须有确定的股权登记日，排除纯预案
+            if not rec or rec == "None":
+                continue
+            code = str(x.get("SECURITY_CODE") or "")
+            nm = str(x.get("SECURITY_NAME_ABBR") or "")
+            key = code or nm
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            plan = str(x.get("IMPL_PLAN_PROFILE") or "").strip()
+            pretax = x.get("PRETAX_BONUS_RMB")
+            div_ratio = x.get("DIVIDENT_RATIO")
+            out.append({
+                "名称": nm,
+                "代码": code,
+                "公告日期": notice,
+                "股权登记日": rec,
+                "除权除息日": str(x.get("EX_DIVIDEND_DATE") or "")[:10] or "—",
+                "方案": plan or "—",
+                "税前分红": pretax if pretax is not None else "—",
+                "股息率": div_ratio,
+                "进度": str(x.get("ASSIGN_PROGRESS") or ""),
+                "标签": "中性",
+                "解读": explain_equity_record({
+                    "名称": nm, "股权登记日": rec,
+                    "除权除息日": str(x.get("EX_DIVIDEND_DATE") or "")[:10],
+                    "方案": plan, "进度": x.get("ASSIGN_PROGRESS"),
+                }),
+            })
+        # 已翻到当天之前的公告即可停止（按公告日倒序）
+        if oldest and oldest < today.strftime("%Y-%m-%d"):
+            break
+    out.sort(key=lambda r: (r.get("股权登记日") or "", r.get("代码") or ""))
+    if limit:
+        out = out[:limit]
+    return out
+
+
 def split_sections(news, ann, focus):
     """板块归类：要闻只留新闻、公司公告只留公告，三者互不重复。
 
@@ -1468,6 +1552,9 @@ def build(session="早报", cfg=None):
     result["解禁"] = safe("解禁", lambda: fetch_unlocks(
         span_days=cfg.get("解禁前瞻天数", 7),
         top_n=cfg.get("解禁条数", 10)), {"今日": [], "临近": [], "样本数": 0})
+    result["股权登记日"] = safe("股权登记日", lambda: fetch_equity_record(
+        limit=None,
+        pages=cfg.get("股权登记日回溯页数", 20)), [])
     result["全球市场"] = safe("全球市场", fetch_global_market, [])
     # 全量口径（用户 2026-12-01 再次强调「所有要闻和公告都够看到」）：
     # 直接写死不限条数，不读 config.json 里的旧条数上限。
@@ -1503,5 +1590,6 @@ if __name__ == "__main__":
     print("财报: 预喜%d / 爆雷%d (样本%d)" % (
         len(data["财报"]["预喜"]), len(data["财报"]["爆雷"]), data["财报"]["样本数"]))
     print("解禁: 今日%d / 临近%d" % (len(data["解禁"]["今日"]), len(data["解禁"]["临近"])))
+    print("股权登记日公告: %d" % len(data["股权登记日"]))
     print("全球市场: %d" % len(data["全球市场"]))
     print("要闻: %d | 公告: %d" % (len(data["要闻"]), len(data["公告"])))
