@@ -154,6 +154,47 @@ function tg(){
                .replace("__FILES__", json.dumps(files)))
 
 
+def _shard_reader(payload, img_base, stamp):
+    """阅读器数据过大时拆成多个外部 JS 文件，返回 (index_html, {文件名: 字节})。
+
+    index.html 只保留 ~15KB 骨架 + <script src> 列表，绕开 Contents API 单文件
+    1MB 上限。这样晚报全量数据也能与早/午报一样以「速览阅读器」呈现，
+    不再退回 50 张原图的多图页（2026-12-25 用户反馈晚报发图、加载慢的根因）。
+    """
+    import reader
+    CHUNK_MAX = 700 * 1024
+
+    def dumps(obj):
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+
+    shell = dict(payload)
+    shell["items"] = []
+    files = {"data_0.js": ("window.__ASTOCK_D=" + dumps(shell) + ";").encode("utf-8")}
+    if len(files["data_0.js"]) > CHUNK_MAX:
+        return None, None
+    chunks, cur, cur_size = [], [], 0
+    for it in (payload.get("items") or []):
+        b = dumps(it).encode("utf-8")
+        if cur and cur_size + len(b) + 1 > CHUNK_MAX:
+            chunks.append(cur)
+            cur, cur_size = [], 0
+        cur.append(it)
+        cur_size += len(b) + 1
+    if cur:
+        chunks.append(cur)
+    for k, ch in enumerate(chunks, 1):
+        raw = ("window.__ASTOCK_D.items = window.__ASTOCK_D.items.concat("
+               + dumps(ch) + ");").encode("utf-8")
+        if len(raw) > CHUNK_MAX:
+            return None, None
+        files["data_%d.js" % k] = raw
+    base = img_base.rstrip("/") + "/"
+    scripts = ["%sdata_%d.js?_v=%s" % (base, k, stamp) for k in range(len(files))]
+    html = reader.build_reader_html(None, img_base=img_base, data_script=scripts,
+                                    payload=payload)
+    return html, files
+
+
 def build_index_html(png, pages, codes, ok_idx, theme, warn="", img_base=PAGE_BASE,
                      pushed_ses=None):
     """生成在线页：优先可筛选阅读器；异常时退回原多图页面。
@@ -218,15 +259,30 @@ def build_index_html(png, pages, codes, ok_idx, theme, warn="", img_base=PAGE_BA
         # 编号与文件名严格按上传成功的页对齐，避免归档区裂图
         ok_codes = [code_of(i) for i in ok_idx]
         ok_files = ["latest_%d.jpg" % i for i in ok_idx]
-        html = reader.build_reader_html(data, img_base=img_base, codes=ok_codes,
-                                        img_files=ok_files, url=img_base)
+        payload = reader.build_reader_payload(data, img_base=img_base,
+                                              codes=ok_codes, img_files=ok_files,
+                                              url=img_base)
+        html = reader.build_reader_html(data, img_base=img_base, payload=payload)
         if warn:
             html = html.replace("</body>", warn + "</body>", 1)
-        if len(html.encode("utf-8")) > MAX_INDEX_BYTES:
-            print("阅读器页面 %.0f KB 超出上传上限，退回原多图模式"
-                  % (len(html.encode("utf-8")) / 1024))
-            return legacy + marker
-        return html + marker
+        if len(html.encode("utf-8")) <= MAX_INDEX_BYTES:
+            return html + marker
+        # 数据量大（典型如收盘后的晚报）：拆成外部数据分片，保持速览阅读器格式
+        import time
+        print("阅读器页面 %.0f KB 超出内嵌上限，启用外部数据分片"
+              % (len(html.encode("utf-8")) / 1024))
+        sh_html, sh_files = _shard_reader(payload, img_base, int(time.time()))
+        if sh_html and sh_files:
+            if warn:
+                sh_html = sh_html.replace("</body>", warn + "</body>", 1)
+            for name, content in sorted(sh_files.items()):
+                r = put_file(name, content, "update reader data %s" % name)
+                if not r.get("content"):
+                    print("分片 %s 上传失败，退回原多图页面" % name)
+                    return legacy + marker
+            return sh_html + marker
+        print("阅读器外部分片构造失败，退回原多图页面")
+        return legacy + marker
     except Exception as e:
         print("阅读器生成失败，退回原多图页面:", e)
         return legacy + marker
