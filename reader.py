@@ -438,7 +438,8 @@ renderMust(); render();
 </script></body></html>"""
 
 
-def build_reader_html(data, img_base=DEFAULT_IMG_BASE, codes=None, url="", img_files=None):
+def build_reader_payload(data, img_base=DEFAULT_IMG_BASE, codes=None, url="", img_files=None):
+    """构造阅读器数据载荷（与页面生成解耦，供大数据量外部分片复用）。"""
     items = normalize(data)
     st = stats(data, items)
     top, n_top = must_read(items, 18)
@@ -449,7 +450,7 @@ def build_reader_html(data, img_base=DEFAULT_IMG_BASE, codes=None, url="", img_f
              ["利空", "%d 条" % st["down"]],
              ["中性", "%d 条（默认折叠）" % st["neutral"]],
              ["必看", "%d 条" % n_top]]
-    payload = {
+    return {
         "meta": {
             "title": title,
             "sub": "%s 星期%s · 生成于 %s · 数据仅取当天" % (
@@ -463,9 +464,29 @@ def build_reader_html(data, img_base=DEFAULT_IMG_BASE, codes=None, url="", img_f
         "imgFiles": img_files or [],
         "imgBase": img_base,
     }
-    js = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+
+
+def build_reader_html(data, img_base=DEFAULT_IMG_BASE, codes=None, url="", img_files=None,
+                      data_script=None, payload=None):
+    """生成阅读器页面。
+
+    data_script 为外部 JS 分片地址列表时，数据不内嵌在 HTML 里，
+    页面保持在 ~15KB，避免晚报全量数据撑爆 GitHub Contents API 1MB 上限
+    而退回「原多图页面」（用户反馈晚报发图、加载慢的根因）。
+    """
+    if payload is None:
+        payload = build_reader_payload(data, img_base=img_base, codes=codes,
+                                       url=url, img_files=img_files)
+    theme = SESSION_COLOR.get(payload["meta"]["title"].replace("A股", "", 1), "#37474f")
+    if data_script:
+        tags = "".join('<script src="%s"></script>' % s for s in data_script)
+        return (HTML_TMPL
+                .replace("<script>", tags + "\n<script>", 1)
+                .replace("const D = __DATA__;", "const D = window.__ASTOCK_D;")
+                .replace("__THEME__", theme))
+    js = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     return (HTML_TMPL.replace("__DATA__", js)
-            .replace("__THEME__", SESSION_COLOR.get(s, "#37474f")))
+            .replace("__THEME__", theme))
 
 
 def main():
