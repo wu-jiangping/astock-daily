@@ -26,6 +26,7 @@ jobs:
         env:
           PAT: ${{ secrets.GH_TOKEN }}
           WECOM: ${{ secrets.WECOM_WEBHOOK }}
+          MA10_URL: ${{ secrets.MA10_RUN_URL }}
         run: |
           python3 - <<'PY'
           import os, json, time, base64, datetime, urllib.request, urllib.error
@@ -114,6 +115,28 @@ jobs:
                       print(now.strftime("%H:%M"), "触发", sess, "HTTP", st, flush=True)
                       if st in (200, 204):
                           fired.add(key)
+                  # ---- MA10 选股推送：外部唤醒云端容器，防平台空闲回收 ----
+                  # 云端 /run 幂等（按形态完成日去重），重复触发不会刷屏。
+                  ma10_url = os.environ.get("MA10_URL", "").strip()
+                  if ma10_url and wd <= 5:
+                      for tag, a, b in (("MA10-09", 9 * 60 + 3, 9 * 60 + 20),
+                                        ("MA10-21", 21 * 60, 21 * 60 + 20)):
+                          key = day + "-" + tag
+                          if key in fired or not (a <= nowmin <= b):
+                              continue
+                          st2 = 0
+                          try:
+                              req = urllib.request.Request(
+                                  ma10_url, headers={"User-Agent": "ma10-wakeup"})
+                              with urllib.request.urlopen(req, timeout=25) as r:
+                                  st2 = r.status
+                          except Exception as e:
+                              print(now.strftime("%H:%M"), "MA10 唤醒异常", tag,
+                                    type(e).__name__, flush=True)
+                          if st2 == 200:
+                              fired.add(key)
+                              print(now.strftime("%H:%M"), "MA10 唤醒成功", tag,
+                                    "HTTP", st2, flush=True)
                   elapsed = time.monotonic() - start
                   if elapsed - last_beat >= 600:
                       print("心跳：已运行 %.0f 分钟，北京 %s" % (
